@@ -38,6 +38,7 @@
 
 
 
+/* '-abc'처럼 묶어 쓴 짧은 옵션을 한 글자씩 조회해 순서대로 콜백에 전달한다. */
 static int
 cmdline_handle_short_opt_group(const CMDLINE_OPTION* options, const char* arggroup,
         int (*callback)(int /*optval*/, const char* /*arg*/, void* /*userdata*/),
@@ -56,7 +57,7 @@ cmdline_handle_short_opt_group(const CMDLINE_OPTION* options, const char* arggro
         if(opt->id != 0  &&  !(opt->flags & CMDLINE_OPTFLAG_REQUIREDARG)) {
             ret = callback(opt->id, NULL, userdata);
         } else {
-            /* Unknown option. */
+            /* 등록되지 않은 짧은 옵션이다. */
             char badoptname[3];
             badoptname[0] = '-';
             badoptname[1] = arggroup[i];
@@ -72,6 +73,7 @@ cmdline_handle_short_opt_group(const CMDLINE_OPTION* options, const char* arggro
     return ret;
 }
 
+/* 각 토큰을 옵션 표와 비교하고 필요한 경우 다음 토큰까지 인자로 소비한다. */
 int
 cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
         int (*callback)(int /*optval*/, const char* /*arg*/, void* /*userdata*/),
@@ -86,9 +88,8 @@ cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
 
     auxbuf[CMDLINE_AUXBUF_SIZE] = '\0';
 
-    /* Check whether there is any CMDLINE_OPTFLAG_COMPILERLIKE option with
-     * a name not starting with '-'. That would imply we can to check for
-     * non-option arguments only after refusing all such options. */
+    /* 하이픈 없이 시작하는 컴파일러식 옵션이 있으면 일반 단어도 먼저 옵션 이름과
+     * 대조해야 한다. */
     for(opt = options; opt->id != 0; opt++) {
         if((opt->flags & CMDLINE_OPTFLAG_COMPILERLIKE)  &&  opt->longname[0] != '-')
             fast_optarg_decision = 0;
@@ -96,23 +97,20 @@ cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
 
     while(i < argc) {
         if(after_doubledash  ||  strcmp(argv[i], "-") == 0) {
-            /* Non-option argument.
-             * Standalone "-" usually means "read from stdin" or "write to
-             * stdout" so treat it always as a non-option. */
+            /* 단독 '-'는 보통 표준 입력이나 표준 출력을 뜻하므로 위치 인자로 남긴다. */
             ret = callback(CMDLINE_OPTID_NONE, argv[i], userdata);
         } else if(strcmp(argv[i], "--") == 0) {
-            /* End of options. All the remaining tokens are non-options
-             * even if they start with a dash. */
+            /* '--' 뒤는 하이픈으로 시작해도 모두 위치 인자다. */
             after_doubledash = 1;
         } else if(fast_optarg_decision  &&  argv[i][0] != '-') {
-            /* Non-option argument. */
+            /* 옵션이 아닌 인자를 넘긴다. */
             ret = callback(CMDLINE_OPTID_NONE, argv[i], userdata);
         } else {
             for(opt = options; opt->id != 0; opt++) {
                 if(opt->flags & CMDLINE_OPTFLAG_COMPILERLIKE) {
                     size_t len = strlen(opt->longname);
                     if(strncmp(argv[i], opt->longname, len) == 0) {
-                        /* Compiler-like option. */
+                        /* 컴파일러식 옵션은 이름 바로 뒤에서 인자가 시작될 수 있다. */
                         if(argv[i][len] != '\0')
                             ret = callback(opt->id, argv[i] + len, userdata);
                         else if(i+1 < argc)
@@ -124,16 +122,16 @@ cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
                 } else if(opt->longname != NULL  &&  strncmp(argv[i], "--", 2) == 0) {
                     size_t len = strlen(opt->longname);
                     if(strncmp(argv[i]+2, opt->longname, len) == 0) {
-                        /* Regular long option. */
+                        /* '--'로 시작하는 일반적인 긴 옵션이다. */
                         if(argv[i][2+len] == '\0') {
-                            /* with no argument provided. */
+                            /* 옵션 이름만 주어진 경우다. */
                             if(!(opt->flags & CMDLINE_OPTFLAG_REQUIREDARG))
                                 ret = callback(opt->id, NULL, userdata);
                             else
                                 ret = callback(CMDLINE_OPTID_MISSINGARG, argv[i], userdata);
                             break;
                         } else if(argv[i][2+len] == '=') {
-                            /* with an argument provided. */
+                            /* 등호 뒤에 인자가 함께 들어 있다. */
                             if(opt->flags & (CMDLINE_OPTFLAG_OPTIONALARG | CMDLINE_OPTFLAG_REQUIREDARG)) {
                                 ret = callback(opt->id, argv[i]+2+len+1, userdata);
                             } else {
@@ -147,7 +145,7 @@ cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
                     }
                 } else if(opt->shortname != '\0'  &&  argv[i][0] == '-') {
                     if(argv[i][1] == opt->shortname) {
-                        /* Regular short option. */
+                        /* 하이픈 하나와 한 글자 이름으로 된 짧은 옵션이다. */
                         if(opt->flags & CMDLINE_OPTFLAG_REQUIREDARG) {
                             if(argv[i][2] != '\0')
                                 ret = callback(opt->id, argv[i]+2, userdata);
@@ -159,8 +157,7 @@ cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
                         } else {
                             ret = callback(opt->id, NULL, userdata);
 
-                            /* There might be more (argument-less) short options
-                             * grouped together. */
+                            /* 뒤에 인자가 필요 없는 다른 짧은 옵션들이 붙었을 수 있다. */
                             if(ret == 0  &&  argv[i][2] != '\0')
                                 ret = cmdline_handle_short_opt_group(options, argv[i]+2, callback, userdata);
                             break;
@@ -169,16 +166,16 @@ cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
                 }
             }
 
-            if(opt->id == 0) {  /* still not handled? */
+            if(opt->id == 0) {  /* 표 끝까지 일치하는 항목이 없는 경우 */
                 if(argv[i][0] != '-') {
-                    /* Non-option argument. */
+                    /* 위치 인자로 처리한다. */
                     ret = callback(CMDLINE_OPTID_NONE, argv[i], userdata);
                 } else {
-                    /* Unknown option. */
+                    /* 알 수 없는 옵션으로 보고한다. */
                     char* badoptname = argv[i];
 
                     if(strncmp(badoptname, "--", 2) == 0) {
-                        /* Strip any argument from the long option. */
+                        /* 오류에 옵션 이름만 표시하도록 긴 옵션에 붙은 인자를 떼어 낸다. */
                         char* assignment = strchr(badoptname, '=');
                         if(assignment != NULL) {
                             size_t len = assignment - badoptname;

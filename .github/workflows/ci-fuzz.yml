@@ -34,6 +34,6 @@ jobs:
       if: always() && steps.build.outcome == 'success'
       uses: github/codeql-action/upload-sarif@v4
       with:
-        # Path to SARIF file relative to the root of the repository
+        # 저장소 루트를 기준으로 지정한 SARIF 결과 파일의 경로다.
         sarif_file: cifuzz-sarif/results.sarif
         checkout_path: cifuzz-sarif

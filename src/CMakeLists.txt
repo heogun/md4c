@@ -1,13 +1,15 @@
 set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS 1)
 
-# Handle absolute include and lib dirs outside of CMAKE_INSTALL_PREFIX
-include(JoinPaths.cmake) # can be replaced by cmake_path(APPEND) in CMake 3.20
+# 헤더나 라이브러리 설치 경로를 절대 경로로 지정했다면 앞에 설치 접두어를 중복해서 붙이지
+# 않는다.
+include(JoinPaths.cmake) # CMake 3.20부터는 cmake_path(APPEND)도 쓸 수 있다.
 join_paths(PKGCONFIG_INCLUDEDIR "\${prefix}" "${CMAKE_INSTALL_INCLUDEDIR}")
 join_paths(PKGCONFIG_LIBDIR "\${prefix}" "${CMAKE_INSTALL_LIBDIR}")
 
-# Build & install rules for MD4C parser library
+# 마크다운 파서 라이브러리와 pkg-config 파일을 만들고 설치한다.
 configure_file(md4c.pc.in md4c.pc @ONLY)
 add_library(md4c md4c.c md4c.h)
+# 빌드 중에는 소스 트리의 헤더를, 설치한 뒤에는 설치 경로의 공개 헤더를 참조한다.
 target_include_directories(md4c PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
@@ -28,7 +30,7 @@ install(
 )
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/md4c.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 
-# Build & install rules for HTML renderer library
+# HTML 출력이 필요할 때만 렌더러와 엔티티 표를 별도 라이브러리로 묶는다.
 if(BUILD_HTML_LIBRARY)
     configure_file(md4c-html.pc.in md4c-html.pc @ONLY)
     add_library(md4c-html md4c-html.c md4c-html.h entity.c entity.h)
@@ -41,6 +43,7 @@ if(BUILD_HTML_LIBRARY)
         SOVERSION ${PROJECT_VERSION_MAJOR}
         PUBLIC_HEADER md4c-html.h
     )
+    # 렌더러를 사용하는 프로젝트가 파서도 함께 연결하도록 의존성을 공개한다.
     target_link_libraries(md4c-html PUBLIC md4c)
     install(
         TARGETS md4c-html
@@ -53,5 +56,5 @@ if(BUILD_HTML_LIBRARY)
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/md4c-html.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 endif()
 
-# Install rules
+# 다른 CMake 프로젝트가 md4c:: 이름으로 설치된 대상을 참조할 수 있게 내보낸다.
 install(EXPORT md4cConfig DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/md4c/ NAMESPACE md4c::)

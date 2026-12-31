@@ -33,7 +33,7 @@
 
 
 
-/* Global options. */
+/* 명령행에서 결정한 입력·출력 경로와 파서 및 렌더러 설정 */
 static unsigned parser_flags = 0;
 #ifndef MD4C_USE_ASCII
     static unsigned renderer_flags = MD_HTML_FLAG_DEBUG | MD_HTML_FLAG_SKIP_UTF8_BOM;
@@ -49,15 +49,12 @@ static const char* html_title = NULL;
 static const char* css_path = NULL;
 
 
-/*********************************
- ***  Simple grow-able buffer  ***
- *********************************/
+/*******************************************
+ *** 필요할 때 용량을 늘리는 메모리 버퍼 ***
+ *******************************************/
 
-/* We render to a memory buffer instead of directly outputting the rendered
- * documents, as this allows using this utility for evaluating performance
- * of MD4C (--stat option). This allows us to measure just time of the parser,
- * without the I/O.
- */
+/* 결과를 일단 메모리에 모은다. 이렇게 하면 변환에 걸린 시간을 파일 출력 시간과 분리해서
+ * 측정할 수 있다. */
 
 struct membuffer {
     char* data;
@@ -65,6 +62,7 @@ struct membuffer {
     size_t size;
 };
 
+/* 시작 용량만큼 공간을 마련하고 실제 사용 길이는 0으로 둔다. */
 static void
 membuf_init(struct membuffer* buf, MD_SIZE new_asize)
 {
@@ -77,6 +75,7 @@ membuf_init(struct membuffer* buf, MD_SIZE new_asize)
     }
 }
 
+/* 변환이 끝난 입력 또는 출력 버퍼의 메모리를 반환한다. */
 static void
 membuf_fini(struct membuffer* buf)
 {
@@ -84,6 +83,7 @@ membuf_fini(struct membuffer* buf)
         free(buf->data);
 }
 
+/* 더 많은 내용을 넣을 수 있도록 기존 데이터를 유지한 채 버퍼를 늘린다. */
 static void
 membuf_grow(struct membuffer* buf, size_t new_asize)
 {
@@ -95,6 +95,7 @@ membuf_grow(struct membuffer* buf, size_t new_asize)
     buf->asize = new_asize;
 }
 
+/* 새 조각이 들어갈 자리를 확보한 뒤 사용 중인 데이터 바로 뒤에 복사한다. */
 static void
 membuf_append(struct membuffer* buf, const char* data, MD_SIZE size)
 {
@@ -113,16 +114,18 @@ membuf_append(struct membuffer* buf, const char* data, MD_SIZE size)
 }
 
 
-/**********************
- ***  Main program  ***
- **********************/
+/*******************************
+ *** 파일 변환과 명령행 처리 ***
+ *******************************/
 
+/* md_html()이 보내는 HTML 조각을 userdata가 가리키는 출력 버퍼에 순서대로 모은다. */
 static void
 process_output(const MD_CHAR* text, MD_SIZE size, void* userdata)
 {
     membuf_append((struct membuffer*) userdata, text, size);
 }
 
+/* 입력을 한 문서로 읽고 HTML로 변환한 다음 필요하면 문서 외곽 태그를 붙여 출력한다. */
 static int
 process_file(const char* in_path, FILE* in, FILE* out)
 {
@@ -136,7 +139,7 @@ process_file(const char* in_path, FILE* in, FILE* out)
 
     membuf_init(&buf_in, 32 * 1024);
 
-    /* Read the input file into a buffer. */
+    /* 파일을 여러 번에 나눠 읽어 입력 버퍼에 이어 붙인다. */
     while(1) {
         if(buf_in.size >= buf_in.asize)
             membuf_grow(&buf_in, buf_in.asize + buf_in.asize / 2);
@@ -147,13 +150,11 @@ process_file(const char* in_path, FILE* in, FILE* out)
         buf_in.size += n;
     }
 
-    /* Input size is good estimation of output size. Add some more reserve to
-     * deal with the HTML header/footer and tags. */
+    /* 입력 크기를 기준으로 태그와 문서 머리말, 꼬리말을 더할 여유를 둔다. */
     membuf_init(&buf_out, (MD_SIZE)(buf_in.size + buf_in.size/8 + 64));
 
-    /* Special mode for reproducing a test case found with a fuzzing tool.
-     * We assume file the same file format as produced by the fuzzer implemented
-     * in test/fuzzers/fuzz-mdhtml.c. */
+    /* 테스트 입력 재생 모드에서는 앞의 두 정수를 설정값으로 읽고 나머지만 문서로
+     * 처리한다. */
     if(want_replay_fuzz) {
         if(buf_in.size < 2 * sizeof(unsigned)) {
             fprintf(stderr, "File %s isn't valid fuzz test case.\n", in_path);
@@ -161,18 +162,17 @@ process_file(const char* in_path, FILE* in, FILE* out)
             goto out;
         }
 
-        /* Override parser and renderer flags with those from the test case. */
+        /* 테스트에 기록된 파서와 렌더러 설정을 적용한다. */
         p_flags = ((unsigned*)buf_in.data)[0];
         r_flags = ((unsigned*)buf_in.data)[1] | MD_HTML_FLAG_DEBUG;
 
-        /* And get rid of them from the text input to the parser. */
+        /* 설정값을 읽은 만큼 문서 시작 위치와 길이를 조정한다. */
         memmove(buf_in.data, buf_in.data + 2 * sizeof(unsigned),
                     buf_in.size - 2 * sizeof(unsigned));
         buf_in.size -= 2 * sizeof(unsigned);
     }
 
-    /* Parse the document. This shall call our callbacks provided via the
-     * md_renderer_t structure. */
+    /* md_html()이 변환 중 process_output()을 여러 번 호출해 결과를 누적한다. */
     t0 = clock();
 
     ret = md_html(buf_in.data, (MD_SIZE)buf_in.size, process_output,
@@ -184,7 +184,7 @@ process_file(const char* in_path, FILE* in, FILE* out)
         goto out;
     }
 
-    /* Write down the document in the HTML format. */
+    /* 요청한 형식에 맞춰 완성한 HTML을 출력한다. */
     if(want_fullhtml) {
         if(want_xhtml) {
             fprintf(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -225,7 +225,7 @@ process_file(const char* in_path, FILE* in, FILE* out)
         }
     }
 
-    /* Success if we have reached here. */
+    /* 여기까지 모든 단계가 끝났으면 성공이다. */
     ret = 0;
 
 out:
@@ -279,12 +279,13 @@ static const CMDLINE_OPTION cmdline_options[] = {
     {  0,  "fno-html",                      'H', 0 },
     {  0,  "fno-indented-code",             'I', 0 },
 
-    /* Undocumented option for replaying test cases from fuzzers. */
+    /* 저장된 테스트 입력을 재생하는 내부 옵션이다. */
     {  0,  "replay-fuzz",                   'r', 0 },
 
     {  0,  NULL,                             0,  0 }
 };
 
+/* 지원하는 문법 확장과 출력 옵션을 사용 예와 함께 안내한다. */
 static void
 usage(void)
 {
@@ -356,6 +357,7 @@ usage(void)
     );
 }
 
+/* 명령행 도구의 버전 정보를 표시한다. */
 static void
 version(void)
 {
@@ -365,10 +367,12 @@ version(void)
 static const char* input_path = NULL;
 static const char* output_path = NULL;
 
+/* 옵션 표의 식별자를 실제 설정에 반영한다. 문법을 바꾸는 플래그와 HTML 출력을 바꾸는
+ * 플래그는 따로 모은다. */
 static int
 cmdline_callback(int opt, char const* value, void* data)
 {
-    (void) data;   /* unused parameter */
+    (void) data;   /* 사용하지 않는 콜백 인자 */
 
     switch(opt) {
         case 0:
@@ -431,6 +435,7 @@ cmdline_callback(int opt, char const* value, void* data)
     return 0;
 }
 
+/* 옵션을 읽고 파일을 연 뒤 변환 결과를 종료 상태로 돌려준다. */
 int
 main(int argc, char** argv)
 {
@@ -443,6 +448,7 @@ main(int argc, char** argv)
         exit(EXIT_FAILURE);
     }
 
+    /* 경로를 생략하거나 '-'를 지정한 쪽은 표준 스트림을 그대로 사용한다. */
     if(input_path != NULL && strcmp(input_path, "-") != 0) {
         in = fopen(input_path, "rb");
         if(in == NULL) {
@@ -459,6 +465,7 @@ main(int argc, char** argv)
     }
 
     ret = process_file((input_path != NULL) ? input_path : "<stdin>", in, out);
+    /* 이 함수에서 별도로 연 파일만 닫는다. */
     if(in != stdin)
         fclose(in);
     if(out != stdout)

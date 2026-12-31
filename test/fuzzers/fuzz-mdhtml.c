@@ -7,17 +7,18 @@
 static void
 process_output(const MD_CHAR* text, MD_SIZE size, void* userdata)
 {
-   /* This is a dummy function because we don't need to generate any output
-    * actually. */
+   /* 변환 결과를 따로 저장할 필요가 없어 출력 콜백은 아무 일도 하지 않는다. */
    return;
 }
 
+/* 테스트 입력에서 설정 부분과 문서 본문을 분리해 HTML 변환 함수에 넘긴다. */
 int
 LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     unsigned parser_flags, renderer_flags;
 
-    /* We interpret the 1st 8 bytes as parser flags and renderer flags. */
+    /* 앞의 unsigned 두 개가 각각 파서와 렌더러 옵션이다. 이만큼의 데이터가 없으면
+     * 처리하지 않는다. */
     if(size < 2 * sizeof(unsigned)) {
         return 0;
     }

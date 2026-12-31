@@ -22,11 +22,14 @@ on:
   workflow_dispatch:
 
 jobs:
+  # ESP-IDF 예제에 MD4C를 컴포넌트로 추가해 공개 헤더와 라이브러리가 함께 빌드되는지
+  # 확인한다.
   espidf:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      # SDK 이미지를 매번 내려받지 않도록 캐시 유무에 따라 저장 또는 복원을 선택한다.
       - name: Cache ESP-IDF docker image
         id: idf-cache
         uses: actions/cache@v4
@@ -57,6 +60,7 @@ jobs:
               && cd smoke \
               && idf.py build
 
+  # PlatformIO에서는 프레임워크별로 같은 최소 예제를 컴파일한다.
   platformio:
     runs-on: ubuntu-latest
     strategy:

@@ -31,46 +31,22 @@ extern "C" {
 #endif
 
 
-/* The option may have an argument. (Affects only long option.) */
+/* 긴 옵션에 선택적으로 인자를 붙일 수 있다. */
 #define CMDLINE_OPTFLAG_OPTIONALARG     0x0001
 
-/* The option must have an argument.
- * Such short option cannot be grouped within single '-abc'. */
+/* 인자가 반드시 필요하다. 이 플래그가 있는 짧은 옵션은 '-abc'처럼 묶을 수 없다. */
 #define CMDLINE_OPTFLAG_REQUIREDARG     0x0002
 
-/* Enable special compiler-like mode for the long option.
- *
- * Note ::shortname is not supported with this flag. CMDLINE_OPTION::shortname
- * is silently ignored if the flag is used.
- *
- * With this flag, CMDLINE_OPTION::longname is treated differently as follows:
- *
- * 1. The option matches if the CMDLINE_OPTION::longname is the exact prefix
- *    of the argv[i] from commandline.
- *
- * 2. Double dash ("--") is not automatically prepended to
- *    CMDLINE_OPTION::longname. (If you desire any leading dash, include it
- *    explicitly in CMDLINE_OPTION initialization.)
- *
- * 3. An argument is required (the flag CMDLINE_OPTFLAG_COMPILERLIKE implicitly
- *    implies also the flag CMDLINE_OPTFLAG_REQUIREDARG).
- *
- *    But there is no "=" delimiter expected between the option and argument,
- *    however there is an optional whitespace allowed.
- *
- *    This offers similar semantics to common compiler options. For example:
- *      -DDEBUG=0               (If -D is the option, DEBUG=0 is the argument)
- *      -Isrc/include           (If -I is the option, src/include is the argument)
- *      -I src/include          (Equivalent to the above)
- *      -isystem /usr/include   (If -isystem is the option, /usr/include is the argument)
- *      -lmath                  (If -l is the option, math is the argument)
- */
+/* 컴파일러 옵션처럼 이름 바로 뒤에 인자를 붙일 수 있게 한다. shortname은 무시하며
+ * longname이 입력 토큰의 접두사와 일치해야 한다. '--'를 자동으로 붙이지 않으므로 필요한
+ * 하이픈까지 이름에 적는다.
+ * 인자는 필수지만 등호는 쓰지 않는다. 예를 들어 '-DDEBUG=0'에서 '-D' 뒤의 'DEBUG=0'이
+ * 인자다. '-Isrc/include'와 '-I src/include'는 같은 뜻이다. */
 #define CMDLINE_OPTFLAG_COMPILERLIKE    0x0004
 
 
-/* Special (reserved) option IDs. Do not use these for any CMDLINE_OPTION::id.
- * See documentation of cmdline_read() to get info about their meaning.
- */
+/* 아래 값은 일반 인자와 오류를 콜백에 알릴 때 쓰는 예약 번호다. 사용자 옵션의 id로
+ * 지정하지 않는다. */
 #define CMDLINE_OPTID_NONE              0
 #define CMDLINE_OPTID_UNKNOWN           (-0x7fffffff + 0)
 #define CMDLINE_OPTID_MISSINGARG        (-0x7fffffff + 1)
@@ -78,67 +54,22 @@ extern "C" {
 
 
 typedef struct CMDLINE_OPTION {
-    char shortname;         /* Short (single char) option or 0. */
-    const char* longname;   /* Long name (after "--") or NULL. */
-    int id;                 /* Non-zero ID to identify the option in the callback; or zero to denote end of options list. */
-    unsigned flags;         /* Bitmask of CMDLINE_OPTFLAG_xxxx flags. */
+    char shortname;         /* 한 글자짜리 짧은 이름. 없으면 0 */
+    const char* longname;   /* '--' 뒤의 긴 이름. 없으면 NULL */
+    int id;                 /* 콜백에서 옵션을 구별할 번호. 0은 배열의 끝 */
+    unsigned flags;         /* CMDLINE_OPTFLAG_ 플래그 조합 */
 } CMDLINE_OPTION;
 
 
-/* Parses all options and their arguments as specified by argc, argv accordingly
- * with the given options (except argv[0] which is ignored).
- *
- * The caller must specify the list of supported options in the 1st parameter
- * of the function. The array must end with a record whose CMDLINE_OPTION::id
- * is set to zero.
- *
- * The provided callback function is called for each option on the command
- * line so that:
- *
- *   -- the "id" refers to the id of the option as specified in options[].
- *
- *   -- the "arg" specifies an argument of the option or NULL if none is
- *      provided.
- *
- *   -- the "userdata" just allows to pass in some caller's context into
- *      the callback.
- *
- * Special cases (recognized via special "id" value) are reported to the
- * callback as follows:
- *
- *   -- If id is CMDLINE_OPTID_NONE, the callback informs about a non-option,
- *      also known as a positional argument.
- *
- *      All argv[] tokens which are not interpreted as an options or an argument
- *      of any option fall into this category.
- *
- *      Usually, programs interpret these as file paths to process.
- *
- *   -- If id is CMDLINE_OPTID_UNKNOWN, the corresponding argv[] looks like an
- *      option but it is not found in the options[] passed to cmdline_read().
- *
- *      The callback's parameter arg specifies the guilty command line token.
- *      Usually, program writes down an error message and exits.
- *
- *   -- If id is CMDLINE_OPTID_MISSINGARG, the given option is valid but its
- *      flag in options[] requires an argument; yet there is none on the
- *      command line.
- *
- *      The callback's parameter arg specifies the guilty option name.
- *      Usually, program writes down an error message and exits.
- *
- *   -- If id is CMDLINE_OPTID_BOGUSARG, the given option is valid but its
- *      flag in options[] does not expect an argument; yet the command line
- *      does provide one.
- *
- *      The callback's parameter arg specifies the guilty option name.
- *      Usually, program writes down an error message and exits.
- *
- * On success, zero is returned.
- *
- * If the callback returns a non-zero, cmdline_read() aborts immediately and
- * cmdline_read() propagates the same return value to the caller.
- */
+/* 프로그램 이름인 argv[0]을 제외하고 명령행을 읽는다. options 배열은 id가 0인 항목으로
+ * 끝나야 한다.
+ * 옵션마다 callback(id, arg, userdata)를 호출한다. id는 등록한 번호, arg는 인자 문자열
+ * 또는 NULL, userdata는 호출자가 넘긴 값이다.
+ * CMDLINE_OPTID_NONE은 파일 경로처럼 옵션에 속하지 않는 위치 인자를 뜻한다. UNKNOWN은
+ * 등록되지 않은 옵션, MISSINGARG는 필수 인자 누락, BOGUSARG는 인자를 받지 않는 옵션에
+ * 인자를 준 경우다. 오류를 일으킨 옵션은 arg로 확인한다.
+ * 끝까지 읽으면 0을 반환한다. 콜백이 0 이외의 값을 반환하면 즉시 중단하고 그 값을
+ * 호출자에게 전달한다. */
 
 int cmdline_read(const CMDLINE_OPTION* options, int argc, char** argv,
         int (*callback)(int /*id*/, const char* /*arg*/, void* /*userdata*/),

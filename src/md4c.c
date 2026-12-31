@@ -23,6 +23,9 @@
  * IN THE SOFTWARE.
  */
 
+/* 처음 읽을 때는 파일 아래의 md_parse()와 md_process_doc()에서 시작한다. 블록 경계는
+ * md_analyze_line()과 md_process_line()이, 블록 안의 문법은 md_analyze_inlines()와
+ * md_process_inlines()가 맡는다. */
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -34,16 +37,16 @@
 #include "md4c.h"
 
 
-/*****************************
- ***  Miscellaneous Stuff  ***
- *****************************/
+/*********************************
+ *** 파서의 공통 설정과 매크로 ***
+ *********************************/
 
-/* Make the UTF-8 support the default. */
+/* 빌드할 때 문자 인코딩을 지정하지 않으면 UTF-8로 읽는다. */
 #if !defined MD4C_USE_ASCII && !defined MD4C_USE_UTF8 && !defined MD4C_USE_UTF16
     #define MD4C_USE_UTF8
 #endif
 
-/* Magic for making wide literals with MD4C_USE_UTF16. */
+/* UTF-16 빌드에서는 같은 리터럴 앞에 L을 붙여 와이드 문자로 만든다. */
 #ifdef _T
     #undef _T
 #endif
@@ -53,7 +56,7 @@
     #define _T(x)           x
 #endif
 
-/* Misc. macros. */
+/* 배열 크기, 범위 비교 등 여러 단계에서 쓰는 짧은 연산을 모아 둔다. */
 #define SIZEOF_ARRAY(a)     (sizeof(a) / sizeof((a)[0]))
 
 #define STRINGIZE_(x)       #x
@@ -92,7 +95,7 @@
     #endif
 #endif
 
-/* For falling through case labels in switch statements. */
+/* switch에서 의도적으로 다음 case까지 실행하는 곳을 컴파일러에 알린다. */
 #if defined __clang__ && __clang_major__ >= 12
     #define MD_FALLTHROUGH()        ;__attribute__((fallthrough))
 #elif defined __GNUC__ && __GNUC__ >= 7
@@ -101,25 +104,24 @@
     #define MD_FALLTHROUGH()        ((void)0)
 #endif
 
-/* Suppress "unused parameter" warnings. */
+/* 인터페이스상 필요하지만 여기서 쓰지 않는 매개변수의 경고를 막는다. */
 #define MD_UNUSED(x)                ((void)(x))
 
 
-/******************************
- ***  Some internal limits  ***
- ******************************/
+/*****************************
+ *** 파서 내부의 길이 제한 ***
+ *****************************/
 
-/* We limit code span marks to lower than 32 backticks. This solves the
- * pathologic case of too many openers, each of different length: Their
- * resolving would be then O(n^2). */
+/* 인라인 코드를 여는 백틱은 32개까지만 추적한다. 길이가 다른 여는 기호마다 문서 끝까지
+ * 짝을 찾으면 입력이 길어질수록 비교 횟수가 제곱으로 늘 수 있다. */
 #define CODESPAN_MARK_MAXLEN    32
 
 
-/************************
- ***  Internal Types  ***
- ************************/
+/*******************************
+ *** 파싱 상태와 내부 자료형 ***
+ *******************************/
 
-/* These are omnipresent so lets save some typing. */
+/* 아래에서 자주 쓰는 문자, 길이, 위치 타입의 이름을 줄인다. */
 #define CHAR    MD_CHAR
 #define SZ      MD_SIZE
 #define OFF     MD_OFFSET
@@ -130,7 +132,7 @@ typedef struct MD_CONTAINER_tag MD_CONTAINER;
 typedef struct MD_REF_DEF_tag MD_REF_DEF;
 typedef struct MD_FOOTNOTE_DEF_tag MD_FOOTNOTE_DEF;
 
-/* Forward declaration; full definition is below with MD_LINE_tag. */
+/* 실제 구조체는 아래에서 MD_LINE과 함께 정의한다. */
 typedef struct MD_LINE_tag MD_LINE;
 
 typedef struct MD_LABEL_HASH_ENTRY_tag MD_LABEL_HASH_ENTRY;
@@ -142,7 +144,7 @@ struct MD_LABEL_HASH_ENTRY_tag {
 
 typedef struct MD_LABEL_HASH_TABLE_tag MD_LABEL_HASH_TABLE;
 struct MD_LABEL_HASH_TABLE_tag {
-    /* Flat array of all records. */
+    /* 정의를 발견한 순서대로 한 배열에 보관한다. */
     union {
         void* defs;
         MD_REF_DEF* ref_defs;
@@ -152,52 +154,48 @@ struct MD_LABEL_HASH_TABLE_tag {
     unsigned n_defs;
     unsigned alloc_defs;
 
-    /* The hashtable itself, where the actual entries are pointers into the
-     * array defs[] above. */
+    /* 해시 테이블의 항목은 위 defs 배열에 있는 정의를 가리킨다. */
     void** buckets;
     unsigned n_buckets;
 };
 
 
-/* During analyzes of inline marks, we need to manage stacks of unresolved
- * openers of the given type.
- * The stack connects the marks via MD_MARK::next;
- */
+/* 아직 짝을 찾지 못한 여는 기호를 종류별로 쌓는다. MD_MARK의 next가 같은 스택에 있는
+ * 이전 후보를 가리킨다. */
 typedef struct MD_MARKSTACK_tag MD_MARKSTACK;
 struct MD_MARKSTACK_tag {
-    int top;        /* -1 if empty. */
+    int top;        /* 빈 스택은 -1 */
 };
 
-/* Context propagated through all the parsing. */
+/* md_parse() 호출 한 번에 필요한 상태를 모은다. 입력 위치와 길이는 모두 MD_CHAR 단위로
+ * 센다. */
 typedef struct MD_CTX_tag MD_CTX;
 struct MD_CTX_tag {
-    /* Immutable stuff (parameters of md_parse()). */
+    /* 호출자가 넘긴 입력과 콜백 설정은 파싱 중에 바꾸지 않는다. */
     const CHAR* text;
     SZ size;
     MD_PARSER parser;
     void* userdata;
 
-    /* For optimized scan for new line. */
+    /* 줄 끝을 빠르게 찾기 위해 미리 조사한 정보 */
     OFF cr_horizon;
     OFF lf_horizon;
 
-    /* Helper temporary growing buffer. */
+    /* 여러 단계에서 재사용하고 필요할 때만 늘리는 임시 버퍼 */
     CHAR* buffer;
     unsigned alloc_buffer;
 
-    /* Reference definitions. */
+    /* 참조 링크의 레이블과 목적지 정의 */
     MD_LABEL_HASH_TABLE ref_def_hashtable;
     SZ max_ref_def_output;
 
-    /* Footnote definitions. */
+    /* 각주 정의와 본문에서의 인용 순서 */
     MD_LABEL_HASH_TABLE footnote_hashtable;
-    unsigned next_footnote_index;   /* 1-based counter for sequential numbering */
+    unsigned next_footnote_index;   /* 1부터 매기는 다음 각주 번호 */
     MD_FOOTNOTE_DEF** footnote_order;
 
-    /* Stack of inline/span markers.
-     * This is only used for parsing a single block contents but by storing it
-     * here we may reuse the stack for subsequent blocks; i.e. we have fewer
-     * (re)allocations. */
+    /* 인라인 기호의 짝은 블록마다 새로 찾는다. 배열은 다음 블록에서도 쓰도록 남겨 두어
+     * 매번 메모리를 할당하는 비용을 줄인다. */
     MD_MARK* marks;
     int n_marks;
     int alloc_marks;
@@ -208,18 +206,18 @@ struct MD_CTX_tag {
     char mark_char_map[256];
 #endif
 
-    /* For resolving of inline spans. */
+    /* 같은 기호라도 열기만 가능한지, 닫기도 가능한지에 따라 후보를 나눈다. */
     MD_MARKSTACK opener_stacks[20];
-#define ASTERISK_OPENERS_oo_mod3_0      (ctx->opener_stacks[0])     /* Opener-only */
+#define ASTERISK_OPENERS_oo_mod3_0      (ctx->opener_stacks[0])     /* 열기 전용 */
 #define ASTERISK_OPENERS_oo_mod3_1      (ctx->opener_stacks[1])
 #define ASTERISK_OPENERS_oo_mod3_2      (ctx->opener_stacks[2])
-#define ASTERISK_OPENERS_oc_mod3_0      (ctx->opener_stacks[3])     /* Both opener and closer candidate */
+#define ASTERISK_OPENERS_oc_mod3_0      (ctx->opener_stacks[3])     /* 열기와 닫기 모두 가능 */
 #define ASTERISK_OPENERS_oc_mod3_1      (ctx->opener_stacks[4])
 #define ASTERISK_OPENERS_oc_mod3_2      (ctx->opener_stacks[5])
-#define UNDERSCORE_OPENERS_oo_mod3_0    (ctx->opener_stacks[6])     /* Opener-only */
+#define UNDERSCORE_OPENERS_oo_mod3_0    (ctx->opener_stacks[6])     /* 열기 전용 */
 #define UNDERSCORE_OPENERS_oo_mod3_1    (ctx->opener_stacks[7])
 #define UNDERSCORE_OPENERS_oo_mod3_2    (ctx->opener_stacks[8])
-#define UNDERSCORE_OPENERS_oc_mod3_0    (ctx->opener_stacks[9])     /* Both opener and closer candidate */
+#define UNDERSCORE_OPENERS_oc_mod3_0    (ctx->opener_stacks[9])     /* 열기와 닫기 모두 가능 */
 #define UNDERSCORE_OPENERS_oc_mod3_1    (ctx->opener_stacks[10])
 #define UNDERSCORE_OPENERS_oc_mod3_2    (ctx->opener_stacks[11])
 #define TILDE_OPENERS_1                 (ctx->opener_stacks[12])
@@ -231,62 +229,59 @@ struct MD_CTX_tag {
 #define EQUAL_OPENERS                   (ctx->opener_stacks[18])
 #define PLUS_OPENERS                    (ctx->opener_stacks[19])
 
-    /* Stack of dummies which need to call free() for pointers stored in them.
-     * These are constructed during inline parsing and freed after all the block
-     * is processed (i.e. all callbacks referring those strings are called). */
+    /* 인라인을 처리하면서 임시 메모리의 주소를 담은 더미 마크를 따로 연결한다. 블록을
+     * 마칠 때 이 목록만 순회해 메모리를 해제한다. */
     MD_MARKSTACK ptr_stack;
 
-    /* For resolving table rows. */
+    /* 표의 한 행에서 셀을 나누는 경계 */
     int n_table_cell_boundaries;
     int table_cell_boundaries_head;
     int table_cell_boundaries_tail;
 
-    /* For resolving links. */
+    /* 링크의 여는 대괄호와 닫는 대괄호를 연결할 때 쓴다. */
     int unresolved_link_head;
     int unresolved_link_tail;
 
-    /* For resolving raw HTML. */
+    /* HTML 종료 기호를 이미 찾아본 범위의 끝을 종류별로 기억한다. */
     OFF html_comment_horizon;
     OFF html_proc_instr_horizon;
     OFF html_decl_horizon;
     OFF html_cdata_horizon;
 
-    /* For resolving permissive autolinks. */
+    /* 꺾쇠괄호가 없는 자동 링크의 끝을 이미 검사한 범위 */
     OFF permissive_autolink_tail_horizon;
 
-    /* For block analysis.
-     * Notes:
-     *   -- It holds MD_BLOCK as well as MD_LINE structures. After each
-     *      MD_BLOCK, its (multiple) MD_LINE(s) follow.
-     *   -- For MD_BLOCK_HTML and MD_BLOCK_CODE, MD_VERBATIMLINE(s) are used
-     *      instead of MD_LINE(s).
-     */
+    /* 블록마다 MD_BLOCK 바로 뒤에 소속된 줄 정보를 연달아 저장한다. 일반 블록에는
+     * MD_LINE을, 공백을 보존해야 하는 HTML과 코드 블록에는 들여쓰기까지 기록한
+     * MD_VERBATIMLINE을 쓴다. */
     void* block_bytes;
     MD_BLOCK* current_block;
     int n_block_bytes;
     int alloc_block_bytes;
 
-    /* Pending count of blank lines not yet reported as MD_BLOCK_BLANK.
-     * Used only with MD_FLAG_PRESERVEBLANKLINES. */
+    /* MD_FLAG_PRESERVEBLANKLINES가 켜졌을 때 아직 MD_BLOCK_BLANK로 전달하지 않은 빈 줄
+     * 수 */
     unsigned n_blank_lines;
 
-    /* For container block analysis. */
+    /* 현재 열려 있는 인용문, 목록 등 바깥 블록의 중첩 상태 */
     MD_CONTAINER* containers;
     int n_containers;
     int alloc_containers;
 
-    /* Minimal indentation to call the block "indented code block". */
+    /* 들여쓰기 코드 블록으로 인정할 최소 칸 수 */
     unsigned code_indent_offset;
 
-    /* Contextual info for line analysis. */
-    SZ code_fence_length;   /* For checking closing fence length. */
-    int html_block_type;    /* For checking closing raw HTML condition. */
+    /* 다음 줄을 판단할 때도 필요한 직전 줄의 정보 */
+    SZ code_fence_length;   /* 닫는 울타리가 이 길이 이상이어야 한다. */
+    int html_block_type;    /* 유형에 따라 HTML 블록이 끝나는 조건이 다르다. */
     int last_line_has_list_loosening_effect;
     int consecutive_blank_lines;
     int last_n_implicit_parents_beg;
     int last_n_implicit_parents_end;
 };
 
+/* 줄의 유형은 아직 확정된 블록과 다르다. 예를 들어 일반 텍스트도 다음 줄의 밑줄에 따라
+ * 제목이 될 수 있다. */
 enum MD_LINETYPE_tag {
     MD_LINE_BLANK,
     MD_LINE_HR,
@@ -302,6 +297,8 @@ enum MD_LINETYPE_tag {
 };
 typedef enum MD_LINETYPE_tag MD_LINETYPE;
 
+/* 한 줄을 분석한 결과다. [beg, end)는 컨테이너 기호 등을 제외하고 다음 단계에서 읽을
+ * 구간이다. */
 typedef struct MD_LINE_ANALYSIS_tag MD_LINE_ANALYSIS;
 struct MD_LINE_ANALYSIS_tag {
     MD_LINETYPE type;
@@ -309,7 +306,7 @@ struct MD_LINE_ANALYSIS_tag {
     int enforce_new_block;
     OFF beg;
     OFF end;
-    unsigned indent;        /* Indentation level. */
+    unsigned indent;        /* 들여쓰기 칸 수 */
 };
 
 struct MD_LINE_tag {
@@ -325,16 +322,15 @@ struct MD_VERBATIMLINE_tag {
 };
 
 
-/*****************
- ***  Helpers  ***
- *****************/
+/*****************************************
+ *** 문자 판별과 콜백 호출을 돕는 함수 ***
+ *****************************************/
 
-/* Character accessors. */
+/* 입력 시작점을 기준으로 위치를 문자 또는 포인터로 바꾼다. */
 #define CH(off)                 (ctx->text[(off)])
 #define STR(off)                (ctx->text + (off))
 
-/* Character classification.
- * Note we assume ASCII compatibility of code points < 128 here. */
+/* 128 미만의 코드 포인트는 ASCII와 같은 값을 갖는다고 가정한다. */
 #define ISIN_(ch, ch_min, ch_max)       ((ch_min) <= (unsigned)(ch) && (unsigned)(ch) <= (ch_max))
 #define ISANYOF_(ch, palette)           ((ch) != _T('\0')  &&  md_strchr((palette), (ch)) != NULL)
 #define ISANYOF2_(ch, ch1, ch2)         ((ch) == (ch1) || (ch) == (ch2))
@@ -372,7 +368,7 @@ struct MD_VERBATIMLINE_tag {
 
 
 #if defined MD4C_USE_UTF16
-    #include <wchar.h>  /* wmemchar() */
+    #include <wchar.h>  /* 와이드 문자 검색 함수 wmemchr() 등 */
 
     #define md_memchr wmemchr
     #define md_strchr wcschr
@@ -384,7 +380,7 @@ struct MD_VERBATIMLINE_tag {
 #endif
 
 
-/* Case insensitive check of string equality. */
+/* ASCII 문자 n개를 대소문자 구분 없이 비교한다. */
 static inline int
 md_ascii_case_eq(const CHAR* s1, const CHAR* s2, SZ n)
 {
@@ -403,12 +399,14 @@ md_ascii_case_eq(const CHAR* s1, const CHAR* s2, SZ n)
     return true;
 }
 
+/* ASCII 문자열의 앞 n개 문자가 그대로 일치하는지 검사한다. */
 static inline int
 md_ascii_eq(const CHAR* s1, const CHAR* s2, SZ n)
 {
     return memcmp(s1, s2, n * sizeof(CHAR)) == 0;
 }
 
+/* NUL이 있는 지점에서 텍스트를 나눠 MD_TEXT_NULLCHAR 콜백으로 따로 전달한다. */
 static int
 md_text_with_null_replacement(MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* str, SZ size)
 {
@@ -440,6 +438,7 @@ md_text_with_null_replacement(MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* str, SZ
 }
 
 
+/* 실패하면 반환값을 유지한 채 호출한 함수의 공통 정리 경로로 이동한다. */
 #define MD_CHECK(func)                                                      \
     do {                                                                    \
         ret = (func);                                                       \
@@ -448,6 +447,7 @@ md_text_with_null_replacement(MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* str, SZ
     } while(0)
 
 
+/* 임시 버퍼가 부족한 경우에만 늘리고 기존 용량이 충분하면 그대로 쓴다. */
 #define MD_TEMP_BUFFER(sz)                                                  \
     do {                                                                    \
         if((sz) > ctx->alloc_buffer) {                                      \
@@ -467,6 +467,8 @@ md_text_with_null_replacement(MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* str, SZ
     } while(0)
 
 
+/* 블록과 인라인 요소에 들어갈 때와 나올 때 사용자 콜백을 호출한다. 콜백이 0 이외의 값을
+ * 돌려주면 파싱도 그 값으로 중단한다. */
 #define MD_ENTER_BLOCK(type, arg)                                           \
     do {                                                                    \
         ret = ctx->parser.enter_block((type), (arg), ctx->userdata);        \
@@ -526,8 +528,7 @@ md_text_with_null_replacement(MD_CTX* ctx, MD_TEXTTYPE type, const CHAR* str, SZ
     } while(0)
 
 
-/* If the offset falls into a gap between line, we return the following
- * line. */
+/* 입력 위치가 어느 줄에 속하는지 찾는다. 줄 사이의 공백에 걸리면 다음 줄을 선택한다. */
 static const MD_LINE*
 md_lookup_line(OFF off, const MD_LINE* lines, MD_SIZE n_lines, MD_SIZE* p_line_index)
 {
@@ -561,9 +562,9 @@ md_lookup_line(OFF off, const MD_LINE* lines, MD_SIZE n_lines, MD_SIZE* p_line_i
 }
 
 
-/*************************
- ***  Unicode Support  ***
- *************************/
+/********************************************
+ *** 유니코드 문자 분류와 대소문자 정규화 ***
+ ********************************************/
 
 typedef struct MD_UNICODE_FOLD_INFO_tag MD_UNICODE_FOLD_INFO;
 struct MD_UNICODE_FOLD_INFO_tag {
@@ -573,12 +574,8 @@ struct MD_UNICODE_FOLD_INFO_tag {
 
 
 #if defined MD4C_USE_UTF16 || defined MD4C_USE_UTF8
-    /* Binary search over sorted "map" of codepoints. Consecutive sequences
-     * of codepoints may be encoded in the map by just using the
-     * (MIN_CODEPOINT | 0x40000000) and (MAX_CODEPOINT | 0x80000000).
-     *
-     * Returns index of the found record in the map (in the case of ranges,
-     * the minimal value is used); or -1 on failure. */
+    /* 정렬된 코드 포인트 표를 이진 탐색한다. 연속 구간은 시작값에 0x40000000, 끝값에
+     * 0x80000000을 붙여 두 칸에 담는다. 찾으면 첫 칸의 인덱스를, 없으면 -1을 반환한다. */
     static int
     md_unicode_bsearch__(unsigned codepoint, const unsigned* map, size_t map_size)
     {
@@ -588,7 +585,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
         beg = 0;
         end = (int) map_size-1;
         while(beg <= end) {
-            /* Pivot may be a range, not just a single value. */
+            /* 중간 위치가 구간의 한쪽 끝이면 다른 쪽 끝까지 포함해 비교한다. */
             pivot_beg = pivot_end = (beg + end) / 2;
             if(map[pivot_end] & 0x40000000)
                 pivot_end++;
@@ -611,16 +608,15 @@ struct MD_UNICODE_FOLD_INFO_tag {
     {
 #define R(cp_min, cp_max)   ((cp_min) | 0x40000000), ((cp_max) | 0x80000000)
 #define S(cp)               (cp)
-        /* Unicode "Zs" category.
-         * (generated by scripts/build_whitespace_map.py) */
+        /* scripts/build_whitespace_map.py로 만든 유니코드 공백 구분자(Zs) 표 */
         static const unsigned WHITESPACE_MAP[] = {
             S(0x0020), S(0x00a0), S(0x1680), R(0x2000,0x200a), S(0x202f), S(0x205f), S(0x3000)
         };
 #undef R
 #undef S
 
-        /* The ASCII ones are the most frequently used ones, also CommonMark
-         * specification requests few more in this range. */
+        /* 흔한 ASCII 공백은 먼저 판별한다. CommonMark가 추가로 공백으로 보는 제어 문자도
+         * 여기에 포함된다. */
         if(codepoint <= 0x7f)
             return ISWHITESPACE_(codepoint);
 
@@ -632,8 +628,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
     {
 #define R(cp_min, cp_max)   ((cp_min) | 0x40000000), ((cp_max) | 0x80000000)
 #define S(cp)               (cp)
-        /* Unicode general "P" and "S" categories.
-         * (generated by scripts/build_punct_map.py) */
+        /* scripts/build_punct_map.py로 만든 유니코드 문장 부호(P)와 기호(S) 표 */
         static const unsigned PUNCT_MAP[] = {
             R(0x0021,0x002f), R(0x003a,0x0040), R(0x005b,0x0060), R(0x007b,0x007e), R(0x00a1,0x00a9),
             R(0x00ab,0x00ac), R(0x00ae,0x00b1), S(0x00b4), R(0x00b6,0x00b8), S(0x00bb), S(0x00bf), S(0x00d7),
@@ -701,21 +696,22 @@ struct MD_UNICODE_FOLD_INFO_tag {
 #undef R
 #undef S
 
-        /* The ASCII ones are the most frequently used ones, also CommonMark
-         * specification requests few more in this range. */
+        /* 자주 나오는 ASCII 문장 부호는 표를 검색하지 않고 판별한다. */
         if(codepoint <= 0x7f)
             return ISPUNCT_(codepoint);
 
         return (md_unicode_bsearch__(codepoint, PUNCT_MAP, SIZEOF_ARRAY(PUNCT_MAP)) >= 0);
     }
 
+    /* 대소문자를 무시한 비교에 쓸 코드 포인트 열을 구한다. 한 글자를 바꾸면 최대 세
+     * 글자가 되므로 결과 길이도 함께 기록한다. */
     static void
     md_get_unicode_fold_info(unsigned codepoint, MD_UNICODE_FOLD_INFO* info)
     {
 #define R(cp_min, cp_max)   ((cp_min) | 0x40000000), ((cp_max) | 0x80000000)
 #define S(cp)               (cp)
-        /* Unicode "Pc", "Pd", "Pe", "Pf", "Pi", "Po", "Ps" categories.
-         * (generated by scripts/build_folding_map.py) */
+        /* scripts/build_folding_map.py로 만든 변환표다. 변환 결과의 길이에 따라 1, 2,
+         * 3으로 나누었다. */
         static const unsigned FOLD_MAP_1[] = {
             R(0x0041,0x005a), S(0x00b5), R(0x00c0,0x00d6), R(0x00d8,0x00de), R(0x0100,0x012e), R(0x0132,0x0136),
             R(0x0139,0x0147), R(0x014a,0x0176), S(0x0178), R(0x0179,0x017d), S(0x017f), S(0x0181), S(0x0182),
@@ -818,7 +814,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
 
         int i;
 
-        /* Fast path for ASCII characters. */
+        /* ASCII는 변환표를 찾지 않고 바로 처리한다. */
         if(codepoint <= 0x7f) {
             info->codepoints[0] = codepoint;
             if(ISUPPER_(codepoint))
@@ -827,13 +823,13 @@ struct MD_UNICODE_FOLD_INFO_tag {
             return;
         }
 
-        /* Try to locate the codepoint in any of the maps. */
+        /* 결과 길이별 표에서 해당 코드 포인트를 찾는다. */
         for(i = 0; i < (int) SIZEOF_ARRAY(FOLD_MAP_LIST); i++) {
             int index;
 
             index = md_unicode_bsearch__(codepoint, FOLD_MAP_LIST[i].map, FOLD_MAP_LIST[i].map_size);
             if(index >= 0) {
-                /* Found the mapping. */
+                /* 찾은 칸에 대응하는 변환 결과를 복사한다. */
                 unsigned n_codepoints = FOLD_MAP_LIST[i].n_codepoints;
                 const unsigned* map = FOLD_MAP_LIST[i].map;
                 const unsigned* codepoints = FOLD_MAP_LIST[i].data + (index * n_codepoints);
@@ -842,13 +838,13 @@ struct MD_UNICODE_FOLD_INFO_tag {
                 info->n_codepoints = n_codepoints;
 
                 if(FOLD_MAP_LIST[i].map[index] != codepoint) {
-                    /* The found mapping maps whole range of codepoints,
-                     * i.e. we have to offset info->codepoints[0] accordingly. */
+                    /* 범위를 한 항목으로 압축한 경우에는 시작점에서 떨어진 거리로 실제
+                     * 결과를 보정한다. */
                     if((map[index] & 0x00ffffff)+1 == codepoints[0]) {
-                        /* Alternating type of the range. */
+                        /* 대문자와 소문자가 한 글자씩 번갈아 나오는 범위 */
                         info->codepoints[0] = codepoint + ((codepoint & 0x1) == (map[index] & 0x1) ? 1 : 0);
                     } else {
-                        /* Range to range kind of mapping. */
+                        /* 입력 구간과 출력 구간이 일대일로 대응하는 범위 */
                         info->codepoints[0] += (codepoint - (map[index] & 0x00ffffff));
                     }
                 }
@@ -857,7 +853,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
             }
         }
 
-        /* No mapping found. Map the codepoint to itself. */
+        /* 대응하는 변환이 없으면 원래 글자 하나를 그대로 쓴다. */
         info->codepoints[0] = codepoint;
         info->n_codepoints = 1;
     }
@@ -869,6 +865,8 @@ struct MD_UNICODE_FOLD_INFO_tag {
     #define IS_UTF16_SURROGATE_LO(word)     (((WORD)(word) & 0xfc00) == 0xdc00)
     #define UTF16_DECODE_SURROGATE(hi, lo)  (0x10000 + ((((unsigned)(hi) & 0x3ff) << 10) | (((unsigned)(lo) & 0x3ff) << 0)))
 
+    /* UTF-16의 상위·하위 서로게이트가 짝을 이루면 두 코드 단위를 한 코드 포인트로
+     * 합친다. */
     static unsigned
     md_decode_utf16le__(const CHAR* str, SZ str_size, SZ* p_size)
     {
@@ -885,6 +883,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
         return str[0];
     }
 
+    /* 구분자 앞의 글자가 서로게이트 쌍일 수 있으므로 뒤에서부터 경계를 확인한다. */
     static unsigned
     md_decode_utf16le_before__(MD_CTX* ctx, OFF off)
     {
@@ -894,7 +893,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
         return CH(off-1);
     }
 
-    /* No whitespace uses surrogates, so no decoding needed here. */
+    /* 공백 문자는 모두 UTF-16 한 단위에 들어가므로 따로 디코딩할 필요가 없다. */
     #define ISUNICODEWHITESPACE_(codepoint) md_is_unicode_whitespace__(codepoint)
     #define ISUNICODEWHITESPACE(off)        md_is_unicode_whitespace__(CH(off))
     #define ISUNICODEWHITESPACEBEFORE(off)  md_is_unicode_whitespace__(CH((off)-1))
@@ -914,6 +913,8 @@ struct MD_UNICODE_FOLD_INFO_tag {
     #define IS_UTF8_LEAD4(byte)     (((unsigned char)(byte) & 0xf8) == 0xf0)
     #define IS_UTF8_TAIL(byte)      (((unsigned char)(byte) & 0xc0) == 0x80)
 
+    /* UTF-8 첫 바이트와 뒤따르는 바이트를 확인해 코드 포인트와 소비한 바이트 수를
+     * 구한다. */
     static unsigned
     md_decode_utf8__(const CHAR* str, SZ str_size, SZ* p_size)
     {
@@ -953,6 +954,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
         return (unsigned) str[0];
     }
 
+    /* 바로 앞 글자를 판별할 때는 UTF-8 연속 바이트를 거슬러 올라가 첫 바이트를 찾는다. */
     static unsigned
     md_decode_utf8_before__(MD_CTX* ctx, OFF off)
     {
@@ -989,6 +991,7 @@ struct MD_UNICODE_FOLD_INFO_tag {
         return md_decode_utf8__(str+off, str_size-off, p_char_size);
     }
 #else
+    /* ASCII 전용 빌드에서는 한 바이트가 곧 한 문자다. */
     #define ISUNICODEWHITESPACE_(codepoint) ISWHITESPACE_(codepoint)
     #define ISUNICODEWHITESPACE(off)        ISWHITESPACE(off)
     #define ISUNICODEWHITESPACEBEFORE(off)  ISWHITESPACE((off)-1)
@@ -1015,17 +1018,12 @@ struct MD_UNICODE_FOLD_INFO_tag {
 #endif
 
 
-/*************************************
- ***  Helper string manipulations  ***
- *************************************/
+/**********************************
+ *** 여러 줄에 걸친 문자열 처리 ***
+ **********************************/
 
-/* Fill buffer with copy of the string between 'beg' and 'end' but replace any
- * line breaks with given replacement character.
- *
- * NOTE: Caller is responsible to make sure the buffer is large enough.
- * (Given the output is always shorter than input, (end - beg) is good idea
- * what the caller should allocate.)
- */
+/* [beg, end) 구간에서 각 줄의 본문만 복사하고 줄바꿈을 지정한 문자로 바꾼다. 호출자가
+ * 출력 버퍼를 준비해야 하며 end - beg개 문자면 충분하다. */
 static void
 md_merge_lines(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* lines, MD_SIZE n_lines,
                CHAR line_break_replacement_char, CHAR* buffer, SZ* p_size)
@@ -1061,8 +1059,7 @@ md_merge_lines(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* lines, MD_SIZE n_li
     }
 }
 
-/* Wrapper of md_merge_lines() which allocates new buffer for the output string.
- */
+/* 결과 버퍼까지 할당한 뒤 md_merge_lines()로 본문을 합친다. */
 static int
 md_merge_lines_alloc(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* lines, MD_SIZE n_lines,
                     CHAR line_break_replacement_char, CHAR** p_str, SZ* p_size)
@@ -1082,6 +1079,7 @@ md_merge_lines_alloc(MD_CTX* ctx, OFF beg, OFF end, const MD_LINE* lines, MD_SIZ
     return 0;
 }
 
+/* 유니코드 공백이 끝나는 위치까지 글자 단위로 전진한다. */
 static OFF
 md_skip_unicode_whitespace(const CHAR* label, OFF off, SZ size)
 {
@@ -1099,17 +1097,12 @@ md_skip_unicode_whitespace(const CHAR* label, OFF off, SZ size)
 }
 
 
-/******************************
- ***  Recognizing raw HTML  ***
- ******************************/
+/***********************************
+ *** 마크다운에 포함된 HTML 인식 ***
+ ***********************************/
 
-/* md_is_html_tag() may be called when processing inlines (inline raw HTML)
- * or when breaking document to blocks (checking for start of HTML block type 7).
- *
- * When breaking document to blocks, we do not yet know line boundaries, but
- * in that case the whole tag has to live on a single line. We distinguish this
- * by n_lines == 0.
- */
+/* 인라인에서는 여러 줄에 걸친 태그를 허용한다. 유형 7의 HTML 블록이 시작하는지 검사할
+ * 때는 태그 전체가 한 줄 안에서 끝나야 한다. */
 static int
 md_is_html_tag(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -1124,39 +1117,32 @@ md_is_html_tag(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF 
         return false;
     off++;
 
-    /* For parsing attributes, we need a little state automaton below.
-     * State -1: no attributes are allowed.
-     * State 0: attribute could follow after some whitespace.
-     * State 1: after a whitespace (attribute name may follow).
-     * State 2: after attribute name ('=' MAY follow).
-     * State 3: after '=' (value specification MUST follow).
-     * State 41: in middle of unquoted attribute value.
-     * State 42: in middle of single-quoted attribute value.
-     * State 43: in middle of double-quoted attribute value.
-     */
+    /* 속성은 직전에 읽은 문자에 따라 다음에 올 수 있는 문자가 달라진다.
+     * -1은 속성 금지, 0은 공백 대기, 1은 속성 이름을 읽을 수 있는 상태다.
+     * 2는 속성 이름 뒤, 3은 등호 뒤라서 반드시 값이 와야 한다.
+     * 41, 42, 43은 각각 따옴표 없는 값, 작은따옴표 안, 큰따옴표 안을 읽는 중이다. */
     attr_state = 0;
 
     if(CH(off) == _T('/')) {
-        /* Closer tag "</ ... >". No attributes may be present. */
+        /* 닫는 태그에는 속성을 붙일 수 없다. */
         attr_state = -1;
         off++;
     }
 
-    /* Tag name */
+    /* 태그 이름을 읽는다. */
     if(off >= line_end  ||  !ISALPHA(off))
         return false;
     off++;
     while(off < line_end  &&  (ISALNUM(off)  ||  CH(off) == _T('-')))
         off++;
 
-    /* (Optional) attributes (if not closer), (optional) '/' (if not closer)
-     * and final '>'. */
+    /* 여는 태그에만 속성과 마지막 슬래시를 허용한다. 두 종류 모두 '>'로 끝난다. */
     while(1) {
         while(off < line_end  &&  !ISNEWLINE(off)) {
             if(attr_state > 40) {
                 if(attr_state == 41 && (ISBLANK(off) || ISANYOF(off, _T("\"'=<>`")))) {
                     attr_state = 0;
-                    off--;  /* Put the char back for re-inspection in the new state. */
+                    off--;  /* 바뀐 상태에서 이 문자를 다시 검사한다. */
                 } else if((attr_state == 42 && CH(off) == _T('\'')) ||
                         (attr_state == 43 && CH(off) == _T('"'))) {
                     attr_state = 0;
@@ -1167,24 +1153,24 @@ md_is_html_tag(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF 
                     attr_state = 1;
                 off++;
             } else if(attr_state <= 2 && CH(off) == _T('>')) {
-                /* End. */
+                /* 태그가 끝났다. */
                 goto done;
             } else if(attr_state <= 2 && CH(off) == _T('/') && off+1 < line_end && CH(off+1) == _T('>')) {
-                /* End with digraph '/>' */
+                /* '/>'로 끝나는 태그다. */
                 off++;
                 goto done;
             } else if((attr_state == 1 || attr_state == 2) && (ISALPHA(off) || CH(off) == _T('_') || CH(off) == _T(':'))) {
                 off++;
-                /* Attribute name */
+                /* 속성 이름이 시작된다. */
                 while(off < line_end && (ISALNUM(off) || ISANYOF(off, _T("_.:-"))))
                     off++;
                 attr_state = 2;
             } else if(attr_state == 2 && CH(off) == _T('=')) {
-                /* Attribute assignment sign */
+                /* 속성 이름과 값 사이의 등호다. */
                 off++;
                 attr_state = 3;
             } else if(attr_state == 3) {
-                /* Expecting start of attribute value. */
+                /* 속성값의 첫 문자로 인용 방식을 결정한다. */
                 if(CH(off) == _T('"'))
                     attr_state = 43;
                 else if(CH(off) == _T('\''))
@@ -1195,13 +1181,12 @@ md_is_html_tag(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF 
                     return false;
                 off++;
             } else {
-                /* Anything unexpected. */
+                /* 현재 상태에서 허용하지 않는 문자다. */
                 return false;
             }
         }
 
-        /* We have to be on a single line. See definition of start condition
-         * of HTML block, type 7. */
+        /* 유형 7의 HTML 블록은 첫 줄에서 태그가 완성되어야 한다. */
         if(n_lines == 0)
             return false;
 
@@ -1227,6 +1212,8 @@ done:
     return true;
 }
 
+/* HTML 구문별 종료 문자열을 찾는다. 검색한 범위를 기억해 다음 후보가 같은 부분을 다시
+ * 훑지 않게 한다. */
 static int
 md_scan_for_html_closer(MD_CTX* ctx, const MD_CHAR* str, MD_SIZE len,
                         const MD_LINE* lines, MD_SIZE n_lines,
@@ -1237,15 +1224,14 @@ md_scan_for_html_closer(MD_CTX* ctx, const MD_CHAR* str, MD_SIZE len,
     MD_SIZE line_index = 0;
 
     if(off < *p_scan_horizon  &&  *p_scan_horizon >= max_end - len) {
-        /* We have already scanned the range up to the max_end so we know
-         * there is nothing to see. */
+        /* max_end까지 이미 조사했으므로 이 범위에는 종료 기호가 없다. */
         return false;
     }
 
     while(true) {
         while(off + len <= lines[line_index].end  &&  off + len <= max_end) {
             if(md_ascii_eq(STR(off), str, len)) {
-                /* Success. */
+                /* 종료 기호를 포함한 다음 위치를 돌려준다. */
                 *p_end = off + len;
                 return true;
             }
@@ -1254,7 +1240,7 @@ md_scan_for_html_closer(MD_CTX* ctx, const MD_CHAR* str, MD_SIZE len,
 
         line_index++;
         if(off >= max_end  ||  line_index >= n_lines) {
-            /* Failure. */
+            /* 끝까지 찾지 못한 범위를 기록한다. */
             *p_scan_horizon = off;
             return false;
         }
@@ -1263,6 +1249,7 @@ md_scan_for_html_closer(MD_CTX* ctx, const MD_CHAR* str, MD_SIZE len,
     }
 }
 
+/* HTML 주석을 여는 문자열과 닫는 문자열을 차례로 검사한다. */
 static int
 md_is_html_comment(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -1275,14 +1262,15 @@ md_is_html_comment(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, 
     if(CH(off+1) != _T('!')  ||  CH(off+2) != _T('-')  ||  CH(off+3) != _T('-'))
         return false;
 
-    /* Skip only "<!" so that we accept also "<!-->" or "<!--->" */
+    /* 짧은 주석인 "<!-->"와 "<!--->"도 허용하도록 "<!"만 건너뛴다. */
     off += 2;
 
-    /* Scan for ordinary comment closer "-->". */
+    /* 일반적인 주석 종료 문자열 "-->"를 찾는다. */
     return md_scan_for_html_closer(ctx, _T("-->"), 3,
                 lines, n_lines, off, max_end, p_end, &ctx->html_comment_horizon);
 }
 
+/* 처리 명령은 '<?'에서 시작하여 '?>'에서 끝난다. */
 static int
 md_is_html_processing_instruction(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -1298,6 +1286,7 @@ md_is_html_processing_instruction(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_l
                 lines, n_lines, off, max_end, p_end, &ctx->html_proc_instr_horizon);
 }
 
+/* HTML 선언의 시작과 선언 이름을 확인하고 끝의 '>'를 찾는다. */
 static int
 md_is_html_declaration(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -1309,7 +1298,7 @@ md_is_html_declaration(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF b
         return false;
     off += 2;
 
-    /* Declaration name. */
+    /* 선언 이름은 영문자로 시작한다. */
     if(off >= lines[0].end  ||  !ISALPHA(off))
         return false;
     off++;
@@ -1320,6 +1309,7 @@ md_is_html_declaration(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF b
                 lines, n_lines, off, max_end, p_end, &ctx->html_decl_horizon);
 }
 
+/* CDATA는 내부의 태그처럼 보이는 문자도 종료 기호 ']]>'까지 한 덩어리로 읽는다. */
 static int
 md_is_html_cdata(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -1338,6 +1328,7 @@ md_is_html_cdata(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OF
                 lines, n_lines, off, max_end, p_end, &ctx->html_cdata_horizon);
 }
 
+/* 가능한 HTML 구문 중 하나라도 완성되면 그 구간을 마크다운 해석에서 제외한다. */
 static int
 md_is_html_any(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -1350,10 +1341,11 @@ md_is_html_any(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg, OFF 
 }
 
 
-/****************************
- ***  Recognizing Entity  ***
- ****************************/
+/******************************
+ *** 문자 참조(엔티티) 인식 ***
+ ******************************/
 
+/* 16진수 문자 참조는 숫자를 1~6자리까지 허용한다. */
 static int
 md_is_hex_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -1371,6 +1363,7 @@ md_is_hex_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, O
     }
 }
 
+/* 10진수 문자 참조는 숫자를 1~7자리까지 허용한다. */
 static int
 md_is_dec_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -1388,6 +1381,8 @@ md_is_dec_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, O
     }
 }
 
+/* 이름은 영문자로 시작하고 영숫자가 이어지는 2~48자다. 실제 이름의 등록 여부는 렌더러가
+ * 판단한다. */
 static int
 md_is_named_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -1410,6 +1405,8 @@ md_is_named_entity_contents(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end,
     }
 }
 
+/* '&' 다음의 접두사로 숫자 참조와 이름 참조를 구분한다. 끝에 세미콜론까지 있어야 하나의
+ * 엔티티다. */
 static int
 md_is_entity_str(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -1434,6 +1431,7 @@ md_is_entity_str(MD_CTX* ctx, const CHAR* text, OFF beg, OFF max_end, OFF* p_end
     }
 }
 
+/* 문서 안의 엔티티도 별도 문자열을 검사할 때와 같은 규칙으로 판별한다. */
 static inline int
 md_is_entity(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -1441,10 +1439,12 @@ md_is_entity(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
 }
 
 
-/******************************
- ***  Attribute Management  ***
- ******************************/
+/********************************************
+ *** 링크 주소와 제목 등 속성 문자열 구성 ***
+ ********************************************/
 
+/* 속성을 완성하기까지 사용할 작업 공간이다. 단순한 문자열에는 구조체 안의 작은 배열만
+ * 빌려 쓴다. */
 typedef struct MD_ATTRIBUTE_BUILD_tag MD_ATTRIBUTE_BUILD;
 struct MD_ATTRIBUTE_BUILD_tag {
     CHAR* text;
@@ -1459,6 +1459,8 @@ struct MD_ATTRIBUTE_BUILD_tag {
 
 #define MD_BUILD_ATTR_NO_ESCAPES    0x0001
 
+/* 속성의 각 조각에 텍스트 종류와 시작 위치를 기록한다. 다음 조각의 시작 위치가 곧 현재
+ * 조각의 끝이다. */
 static int
 md_build_attr_append_substr(MD_CTX* ctx, MD_ATTRIBUTE_BUILD* build,
                             MD_TEXTTYPE type, OFF off)
@@ -1478,7 +1480,7 @@ md_build_attr_append_substr(MD_CTX* ctx, MD_ATTRIBUTE_BUILD* build,
         }
         build->substr_types = new_substr_types;
 
-        /* Note +1 to reserve space for final offset (== raw_size). */
+        /* 마지막 조각의 끝(raw_size)을 쓸 칸을 하나 더 확보한다. */
         new_substr_offsets = (OFF*) realloc(build->substr_offsets,
                                     (new_alloc+1) * sizeof(OFF));
         if(new_substr_offsets == NULL) {
@@ -1495,17 +1497,14 @@ md_build_attr_append_substr(MD_CTX* ctx, MD_ATTRIBUTE_BUILD* build,
     return 0;
 }
 
+/* 속성을 만들다가 중단된 경우까지 고려해 소유한 버퍼만 반환한다. */
 static void
 md_free_attribute(MD_CTX* ctx, MD_ATTRIBUTE_BUILD* build)
 {
     MD_UNUSED(ctx);
 
-    /* A trivial build aliases caller-owned storage and must not be freed.
-     * Every other build owns all three pointers from the moment
-     * md_build_attribute() leaves the trivial branch, even if a growth
-     * realloc later failed while substr_alloc was still 0. Clearing them
-     * keeps this idempotent, which matters because md_build_attribute()
-     * frees on its own abort path before the caller frees again. */
+    /* 단순한 속성은 호출자의 메모리를 그대로 참조한다. 그 밖에는 할당 도중 실패했더라도
+     * 세 포인터를 모두 이 작업 공간에서 관리한다. */
     if(build->substr_types != build->trivial_types) {
         free(build->text);
         free(build->substr_types);
@@ -1518,6 +1517,8 @@ md_free_attribute(MD_CTX* ctx, MD_ATTRIBUTE_BUILD* build)
     }
 }
 
+/* 역슬래시 이스케이프를 풀면서 일반 텍스트, NUL, 엔티티의 경계를 기록해 MD_ATTRIBUTE를
+ * 만든다. */
 static int
 md_build_attribute(MD_CTX* ctx, const CHAR* raw_text, SZ raw_size,
                    unsigned flags, MD_ATTRIBUTE* attr, MD_ATTRIBUTE_BUILD* build)
@@ -1528,8 +1529,7 @@ md_build_attribute(MD_CTX* ctx, const CHAR* raw_text, SZ raw_size,
 
     memset(build, 0, sizeof(MD_ATTRIBUTE_BUILD));
 
-    /* If there is no backslash and no ampersand, build trivial attribute
-     * without any malloc(). */
+    /* 역슬래시, '&', NUL이 없으면 원문을 그대로 참조해 추가 할당을 피한다. */
     is_trivial = true;
     for(raw_off = 0; raw_off < raw_size; raw_off++) {
         if(ISANYOF3_(raw_text[raw_off], _T('\\'), _T('&'), _T('\0'))) {
@@ -1604,13 +1604,14 @@ abort:
 }
 
 
-/**************************************************
- ***  Hashtable (with a text label as its key)  ***
- **************************************************/
+/****************************************
+ *** 레이블로 정의를 찾는 해시 테이블 ***
+ ****************************************/
 
 #define MD_FNV1A_BASE       2166136261U
 #define MD_FNV1A_PRIME      16777619U
 
+/* 입력 바이트를 하나씩 반영해 FNV-1a 해시를 갱신한다. */
 static inline unsigned
 md_fnv1a(unsigned base, const void* data, size_t n)
 {
@@ -1626,9 +1627,8 @@ md_fnv1a(unsigned base, const void* data, size_t n)
     return hash;
 }
 
-/* Label equivalence is quite complicated with regards to whitespace and case
- * folding. This complicates computing a hash of it as well as direct comparison
- * of two labels. */
+/* 같은 레이블은 반드시 같은 해시를 가져야 한다. 비교할 때와 마찬가지로 연속된 공백을
+ * 하나로 합치고 유니코드 대소문자 차이를 없앤 뒤 해시에 반영한다. */
 
 static unsigned
 md_label_hash(const CHAR* label, SZ size)
@@ -1661,6 +1661,7 @@ md_label_hash(const CHAR* label, SZ size)
     return hash;
 }
 
+/* 비교할 쪽의 다음 한 글자를 읽어 대소문자 차이를 없앤 결과를 준비한다. */
 static OFF
 md_label_cmp_load_fold_info(const CHAR* label, OFF off, SZ size,
                             MD_UNICODE_FOLD_INFO* fold_info)
@@ -1669,18 +1670,18 @@ md_label_cmp_load_fold_info(const CHAR* label, OFF off, SZ size,
     SZ char_size;
 
     if(off >= size) {
-        /* Treat end of a link label as a whitespace. */
+        /* 레이블 끝도 공백처럼 다룬다. */
         goto whitespace;
     }
 
     codepoint = md_decode_unicode(label, off, size, &char_size);
     off += char_size;
     if(ISUNICODEWHITESPACE_(codepoint)) {
-        /* Treat all whitespace as equivalent */
+        /* 공백의 종류와 개수가 달라도 같은 공백 하나로 비교한다. */
         goto whitespace;
     }
 
-    /* Get real folding info. */
+    /* 일반 문자는 대소문자 변환표를 적용한다. */
     md_get_unicode_fold_info(codepoint, fold_info);
     return off;
 
@@ -1690,6 +1691,8 @@ whitespace:
     return md_skip_unicode_whitespace(label, off, size);
 }
 
+/* 글자 하나의 변환 결과가 여러 코드 포인트일 수 있다. 양쪽의 결과를 따로 소비하며
+ * 순서대로 비교한다. */
 static int
 md_label_cmp(const CHAR* a_label, SZ a_size, const CHAR* b_label, SZ b_size)
 {
@@ -1706,7 +1709,7 @@ md_label_cmp(const CHAR* a_label, SZ a_size, const CHAR* b_label, SZ b_size)
     while(a_off < a_size || a_fi_off < a_fi.n_codepoints ||
           b_off < b_size || b_fi_off < b_fi.n_codepoints)
     {
-        /* If needed, load fold info for next char. */
+        /* 한쪽의 변환 결과를 모두 소비했으면 그쪽만 다음 글자를 읽는다. */
         if(a_fi_off >= a_fi.n_codepoints) {
             a_fi_off = 0;
             a_off = md_label_cmp_load_fold_info(a_label, a_off, a_size, &a_fi);
@@ -1734,6 +1737,7 @@ struct MD_LABEL_HASH_LIST_tag {
     MD_LABEL_HASH_ENTRY* entries[];
 };
 
+/* 우선 해시를 비교하고 충돌할 때만 레이블의 실제 내용을 대조한다. */
 static int
 md_label_hash_entry_cmp(const void* a, const void* b)
 {
@@ -1749,6 +1753,7 @@ md_label_hash_entry_cmp(const void* a, const void* b)
                     b_entry->label, b_entry->label_size);
 }
 
+/* 정렬용 비교 함수는 레이블이 같아도 정의 순서를 구분한다. */
 static int
 md_label_hash_entry_cmp_for_sort(const void* a, const void* b)
 {
@@ -1756,7 +1761,7 @@ md_label_hash_entry_cmp_for_sort(const void* a, const void* b)
 
     cmp = md_label_hash_entry_cmp(a, b);
 
-    /* Ensure stability of the sorting. */
+    /* 같은 레이블에서는 문서에 먼저 등장한 정의가 앞에 오게 한다. */
     if(cmp == 0) {
         const MD_LABEL_HASH_ENTRY* a_entry = *(const MD_LABEL_HASH_ENTRY**)a;
         const MD_LABEL_HASH_ENTRY* b_entry = *(const MD_LABEL_HASH_ENTRY**)b;
@@ -1770,6 +1775,7 @@ md_label_hash_entry_cmp_for_sort(const void* a, const void* b)
     return cmp;
 }
 
+/* 포인터가 정의 배열 밖을 가리키면 여러 정의를 담은 별도 목록이다. */
 static int
 md_is_complex_label_bucket(MD_LABEL_HASH_TABLE* table, void* bucket)
 {
@@ -1780,6 +1786,7 @@ md_is_complex_label_bucket(MD_LABEL_HASH_TABLE* table, void* bucket)
            (MD_LABEL_HASH_ENTRY*) bucket >= (MD_LABEL_HASH_ENTRY*)((char*)table->defs + table->n_defs * table->def_size);
 }
 
+/* 블록 분석이 끝나 정의 배열의 주소가 고정된 뒤에 검색용 테이블을 만든다. */
 static int
 md_build_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table)
 {
@@ -1796,36 +1803,32 @@ md_build_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table)
     }
     memset(table->buckets, 0, table->n_buckets * sizeof(void*));
 
-    /* Each member of table->buckets[] can be:
-     *  -- NULL,
-     *  -- pointer to the MD_LABEL_HASH_ENTRY, or
-     *  -- pointer to a MD_LABEL_HASH_LIST, which holds multiple pointers to
-     *     such entries.
-     */
+    /* 각 버킷은 비어 있거나(NULL), 정의 하나를 직접 가리키거나, 여러 정의의 포인터를
+     * 모은 목록을 가리킨다. */
     for(i = 0; i < table->n_defs; i++) {
         MD_LABEL_HASH_ENTRY* entry = (MD_LABEL_HASH_ENTRY*) ((char*) table->defs + i * table->def_size);
         void** p_bucket = &table->buckets[entry->hash % table->n_buckets];
         MD_LABEL_HASH_LIST* list;
 
         if(*p_bucket == NULL) {
-            /* The bucket is empty. Make it just point to the entry. */
+            /* 첫 항목은 목록을 할당하지 않고 버킷에서 바로 가리킨다. */
             *p_bucket = entry;
             continue;
         }
 
         if(!md_is_complex_label_bucket(table, *p_bucket))
         {
-            /* The bucket already contains one entry. Lets see whether it is the
-             * same label (duplicate) or different one (hash conflict). */
+            /* 이미 하나가 있다. 같은 레이블의 중복 정의인지 다른 레이블의 해시 충돌인지
+             * 확인한다. */
             MD_LABEL_HASH_ENTRY* old_entry = (MD_LABEL_HASH_ENTRY*) *p_bucket;
 
             if(md_label_cmp(entry->label, entry->label_size,
                         old_entry->label, old_entry->label_size) == 0) {
-                /* Duplicate label: We may ignore this definition. */
+                /* 같은 레이블은 첫 번째 정의만 유효하다. */
                 continue;
             }
 
-            /* Make the bucket complex, i.e. able to hold more entries. */
+            /* 서로 다른 항목을 담을 수 있게 목록으로 바꾼다. */
             list = (MD_LABEL_HASH_LIST*) malloc(sizeof(MD_LABEL_HASH_LIST) +
                         2 * sizeof(MD_LABEL_HASH_ENTRY*));
             if(list == NULL) {
@@ -1840,12 +1843,7 @@ md_build_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table)
             continue;
         }
 
-        /* Append the entry to the complex bucket list.
-         *
-         * Note in this case we ignore potential duplicates to avoid expensive
-         * iterating over the complex bucket. Below, we revisit all the complex
-         * buckets and handle it more cheaply after the complex bucket contents
-         * is sorted. */
+        /* 목록에 추가할 때마다 전체를 훑으면 비싸므로 중복 처리는 정렬 뒤로 미룬다. */
         list = (MD_LABEL_HASH_LIST*) *p_bucket;
         if(list->n_entries >= list->alloc_entries) {
             size_t alloc_entries = list->alloc_entries + list->alloc_entries / 2;
@@ -1864,7 +1862,7 @@ md_build_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table)
         list->n_entries++;
     }
 
-    /* Sort the complex buckets so we can use bsearch() with them. */
+    /* 항목이 여러 개인 버킷은 이진 탐색할 수 있도록 정렬한다. */
     for(i = 0; i < table->n_buckets; i++) {
         void* bucket = table->buckets[i];
         MD_LABEL_HASH_LIST* list;
@@ -1879,10 +1877,8 @@ md_build_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table)
         qsort(list->entries, list->n_entries, sizeof(MD_LABEL_HASH_ENTRY*),
                     md_label_hash_entry_cmp_for_sort);
 
-        /* Disable all duplicates in the complex bucket by forcing all such
-         * records to point to the 1st such entry. I.e. no matter which
-         * record is found during the lookup, it will always point to the right
-         * definition. */
+        /* 중복된 항목은 모두 최초 정의를 가리키게 한다. 이진 탐색이 그중 어느 칸을
+         * 찾아도 결과가 같다. */
         for(j = 1; j < list->n_entries; j++) {
             if(md_label_hash_entry_cmp(&list->entries[j-1], &list->entries[j]) == 0)
                 list->entries[j] = list->entries[j-1];
@@ -1895,6 +1891,8 @@ abort:
     return -1;
 }
 
+/* 별도로 만든 목록과 버킷, 정의 배열을 해제한다. 정의별로 소유한 문자열은 호출자가 먼저
+ * 정리한다. */
 static void
 md_free_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table)
 {
@@ -1913,6 +1911,7 @@ md_free_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table)
     }
 }
 
+/* 버킷에 항목이 하나면 직접 비교하고 여러 개면 정렬한 목록에서 이진 탐색한다. */
 static const MD_LABEL_HASH_ENTRY*
 md_lookup_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table, const CHAR* label, SZ label_size)
 {
@@ -1956,6 +1955,8 @@ md_lookup_label_hashtable(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table, const CHAR* l
     }
 }
 
+/* 정의 배열의 끝에 새 항목을 확보한다. 참조 링크와 각주는 항목 크기가 달라 바이트 단위로
+ * 위치를 계산한다. */
 static void*
 md_add_label_def(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table, const CHAR* label, SZ label_size)
 {
@@ -1990,9 +1991,9 @@ md_add_label_def(MD_CTX* ctx, MD_LABEL_HASH_TABLE* table, const CHAR* label, SZ 
 }
 
 
-/************************************
- ***  Link Reference Definitions  ***
- ************************************/
+/**********************
+ *** 참조 링크 정의 ***
+ **********************/
 
 struct MD_REF_DEF_tag {
     MD_LABEL_HASH_ENTRY entry;
@@ -2004,12 +2005,14 @@ struct MD_REF_DEF_tag {
     unsigned char title_needs_free : 1;
 };
 
+/* 문서에서 모은 참조 링크 정의를 레이블로 찾을 수 있게 색인한다. */
 static int
 md_build_ref_def_hashtable(MD_CTX* ctx)
 {
     return md_build_label_hashtable(ctx, &ctx->ref_def_hashtable);
 }
 
+/* 대괄호 안의 레이블과 일치하는 목적지와 제목을 찾는다. */
 static const MD_REF_DEF*
 md_lookup_ref_def(MD_CTX* ctx, const CHAR* label, SZ label_size)
 {
@@ -2018,25 +2021,26 @@ md_lookup_ref_def(MD_CTX* ctx, const CHAR* label, SZ label_size)
 }
 
 
-/*******************************
- ***  Footnote Definitions   ***
- *******************************/
+/*****************************
+ *** 각주 정의와 인용 순서 ***
+ *****************************/
 
 struct MD_FOOTNOTE_DEF_tag {
     MD_LABEL_HASH_ENTRY entry;
-    unsigned int index;         /* 0 = unreferenced; 1-based order of first reference */
-    unsigned int ref_count;     /* Number of references to this footnote. */
-    MD_LINE* content_lines;     /* always heap-allocated; freed by md_free_footnote_defs */
+    unsigned int index;         /* 미인용은 0, 첫 인용 순서대로 1부터 부여 */
+    unsigned int ref_count;     /* 이 각주를 인용한 횟수 */
+    MD_LINE* content_lines;     /* md_free_footnote_defs()에서 해제할 줄 배열 */
     MD_SIZE n_content_lines;
 };
 
+/* 각주 이름이 비어 있지 않고 닫는 대괄호까지 이어지는지 검사한다. */
 static int
 md_is_footnote_label(MD_CTX* ctx, OFF beg, OFF* p_end)
 {
     OFF end = beg;
 
-    /* No whitespace, no nested square brackets and length below 75 characters.
-     * See https://github.com/mity/md4c/issues/380 */
+    /* 공백과 중첩 대괄호는 허용하지 않는다. 지나치게 긴 후보는 일찍 포기한다. 관련
+     * 논의는 https://github.com/mity/md4c/issues/380 참고. */
     while(end < ctx->size  &&  end - beg <= 75  &&
             !ISWHITESPACE(end)  &&  !ISANYOF2(end, _T('['), _T(']')))
         end++;
@@ -2050,11 +2054,8 @@ md_is_footnote_label(MD_CTX* ctx, OFF beg, OFF* p_end)
     }
 }
 
-/* Returns 0 if not a footnote definition.
- * Returns N > 0 (number of lines consumed) if it is one and the definition
- * was stored successfully.
- * Returns -1 on memory allocation error.
- */
+/* 각주 정의를 저장하면 소비한 줄 수를 반환한다. 정의가 아니면 0, 메모리를 확보하지
+ * 못하면 -1을 반환한다. */
 static int
 md_is_footnote_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
 {
@@ -2066,7 +2067,7 @@ md_is_footnote_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
     MD_SIZE n_content_lines;
     int ret = 0;
 
-    /* Caller guarantees: n_lines >= 1 and lines[0] starts with [^. */
+    /* 호출 전에 첫 줄이 있고 그 줄이 '[^'로 시작하는지 확인했다. */
     MD_ASSERT(n_lines >= 1);
     off = lines[0].beg;
     MD_ASSERT(CH(off) == _T('[')  &&  CH(off+1) == _T('^'));
@@ -2077,26 +2078,22 @@ md_is_footnote_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
         return false;
     label_end = off;
 
-    /* Closing bracket. */
+    /* 레이블 끝의 ']'를 확인한다. */
     if(off >= lines[0].end  ||  CH(off) != _T(']'))
         return false;
     off++;
 
-    /* Colon. */
+    /* 정의에는 ']' 바로 뒤에 ':'가 와야 한다. */
     if(off >= lines[0].end  ||  CH(off) != _T(':'))
         return false;
     off++;
 
-    /* Skip optional whitespace after colon on the first line. */
+    /* 첫 줄에서 콜론 뒤의 공백을 건너뛴다. */
     while(off < lines[0].end  &&  ISWHITESPACE(off))
         off++;
 
-    /* Count continuation lines. GitHub-style footnotes allow the rest of the
-     * paragraph block to form the footnote body, including unindented lines.
-     *
-     * Blank lines cannot appear inside a paragraph block (they always trigger
-     * a block boundary), so we do not need to handle them here. Stop before a
-     * following line which itself starts a new footnote definition. */
+    /* GitHub 방식에서는 같은 문단의 나머지 줄도 들여쓰기와 관계없이 각주 본문이다. 빈
+     * 줄은 이미 문단을 나눴으므로 여기서는 다음 각주 정의가 시작되는지만 확인한다. */
     n = 1;
     while(n < n_lines) {
         OFF def_off = lines[n].beg;
@@ -2116,10 +2113,8 @@ md_is_footnote_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
         n++;
     }
 
-    /* Build content_lines array.
-     * Line 0 content starts after the "[^label]: " prefix.
-     * Lines 1..n-1 are stored verbatim (md4c strips indentation before
-     * handing us MD_LINE, so no further adjustment is needed). */
+    /* 첫 줄에서는 '[^이름]: ' 부분을 빼고 나머지 줄은 앞 단계에서 정리한 범위를 그대로
+     * 저장한다. */
     n_content_lines = (off >= lines[0].end  &&  n > 1) ? n - 1 : n;
     content_lines = (MD_LINE*) malloc(n_content_lines * sizeof(MD_LINE));
     if(content_lines == NULL) {
@@ -2153,6 +2148,7 @@ abort:
     return ret;
 }
 
+/* 본문에서 인용한 이름으로 각주 정의를 찾는다. */
 static MD_FOOTNOTE_DEF*
 md_lookup_footnote_def(MD_CTX* ctx, const CHAR* label, SZ label_size)
 {
@@ -2160,12 +2156,14 @@ md_lookup_footnote_def(MD_CTX* ctx, const CHAR* label, SZ label_size)
                 &ctx->footnote_hashtable, label, label_size);
 }
 
+/* 문서 뒤쪽의 각주도 앞에서 참조할 수 있도록 정의를 모두 모은 뒤 색인한다. */
 static int
 md_build_footnote_def_hashtable(MD_CTX* ctx)
 {
     return md_build_label_hashtable(ctx, &ctx->footnote_hashtable);
 }
 
+/* 각 정의의 본문 줄 배열을 먼저 해제한 뒤 공통 테이블을 정리한다. */
 static void
 md_free_footnote_defs(MD_CTX* ctx)
 {
@@ -2179,13 +2177,12 @@ md_free_footnote_defs(MD_CTX* ctx)
 }
 
 
-/***************************
- ***  Recognizing Links  ***
- ***************************/
+/****************************************
+ *** 링크의 레이블, 목적지, 제목 인식 ***
+ ****************************************/
 
-/* Note this code is partially shared between processing inlines and blocks
- * as reference definitions and links share some helper parser functions.
- */
+/* 블록 단계의 참조 정의와 인라인 단계의 링크가 같은 문법을 쓰므로 두 단계에서 아래
+ * 함수를 공유한다. */
 
 typedef struct MD_LINK_ATTR_tag MD_LINK_ATTR;
 struct MD_LINK_ATTR_tag {
@@ -2198,6 +2195,8 @@ struct MD_LINK_ATTR_tag {
 };
 
 
+/* 대괄호 안의 레이블을 읽는다. 이스케이프된 괄호와 실제 종료 기호를 구별하고 여러 줄에
+ * 걸친 범위도 기록한다. */
 static int
 md_is_link_label(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
                  OFF* p_end, MD_SIZE* p_beg_line_index, MD_SIZE* p_end_line_index,
@@ -2230,14 +2229,14 @@ md_is_link_label(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
                 return false;
             } else if(CH(off) == _T(']')) {
                 if(contents_beg < contents_end) {
-                    /* Success. */
+                    /* 레이블의 경계와 끝이 속한 줄을 확정한다. */
                     *p_contents_beg = contents_beg;
                     *p_contents_end = contents_end;
                     *p_end = off+1;
                     *p_end_line_index = line_index;
                     return true;
                 } else {
-                    /* Link label must have some non-whitespace contents. */
+                    /* 공백뿐인 레이블은 인정하지 않는다. */
                     return false;
                 }
             } else {
@@ -2272,6 +2271,7 @@ md_is_link_label(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
     return false;
 }
 
+/* 꺾쇠괄호 안의 목적지는 닫는 '>'를 기준으로 끝을 찾는다. */
 static int
 md_is_link_destination_A(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end,
                          OFF* p_contents_beg, OFF* p_contents_end)
@@ -2292,7 +2292,7 @@ md_is_link_destination_A(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end,
             return false;
 
         if(CH(off) == _T('>')) {
-            /* Success. */
+            /* 괄호 자체를 제외한 주소의 범위를 돌려준다. */
             *p_contents_beg = beg+1;
             *p_contents_end = off;
             *p_end = off+1;
@@ -2305,6 +2305,7 @@ md_is_link_destination_A(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end,
     return false;
 }
 
+/* 꺾쇠괄호 없는 주소는 공백이나 바깥쪽 닫는 괄호 앞에서 끝난다. */
 static int
 md_is_link_destination_B(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end,
                          OFF* p_contents_beg, OFF* p_contents_end)
@@ -2321,9 +2322,8 @@ md_is_link_destination_B(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end,
         if(ISCNTRLORWHITESPACE(off))
             break;
 
-        /* Link destination may include balanced pairs of unescaped '(' ')'.
-         * Note we limit the maximal nesting level by 32 to protect us from
-         * https://github.com/jgm/cmark/issues/214 */
+        /* 주소에 포함된 괄호는 이스케이프되지 않았다면 짝이 맞아야 한다. 중첩 깊이는
+         * 32단계로 제한한다. */
         if(CH(off) == _T('(')) {
             parenthesis_level++;
             if(parenthesis_level > 32)
@@ -2340,13 +2340,14 @@ md_is_link_destination_B(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end,
     if(parenthesis_level != 0  ||  off == beg)
         return false;
 
-    /* Success. */
+    /* 목적지 구간을 확정한다. */
     *p_contents_beg = beg;
     *p_contents_end = off;
     *p_end = off;
     return true;
 }
 
+/* 첫 문자가 '<'인지에 따라 주소를 읽는 방식을 고른다. */
 static inline int
 md_is_link_destination(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end,
                        OFF* p_contents_beg, OFF* p_contents_end)
@@ -2357,6 +2358,7 @@ md_is_link_destination(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end,
         return md_is_link_destination_B(ctx, beg, max_end, p_end, p_contents_beg, p_contents_end);
 }
 
+/* 링크 주소 뒤에서 선택적인 제목을 읽는다. 제목 안의 줄바꿈도 추적한다. */
 static int
 md_is_link_title(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
                  OFF* p_end, MD_SIZE* p_beg_line_index, MD_SIZE* p_end_line_index,
@@ -2366,7 +2368,7 @@ md_is_link_title(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
     CHAR closer_char;
     MD_SIZE line_index = 0;
 
-    /* White space with up to one line break. */
+    /* 제목 앞의 공백에는 줄바꿈이 한 번까지 올 수 있다. */
     while(off < lines[line_index].end  &&  ISWHITESPACE(off))
         off++;
     if(off >= lines[line_index].end) {
@@ -2380,7 +2382,7 @@ md_is_link_title(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
 
     *p_beg_line_index = line_index;
 
-    /* First char determines how to detect end of it. */
+    /* 첫 문자가 작은따옴표, 큰따옴표, 여는 괄호 중 무엇인지에 따라 종료 문자가 정해진다. */
     switch(CH(off)) {
         case _T('"'):   closer_char = _T('"'); break;
         case _T('\''):  closer_char = _T('\''); break;
@@ -2398,13 +2400,13 @@ md_is_link_title(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
             if(CH(off) == _T('\\')  &&  off+1 < ctx->size  &&  (ISPUNCT(off+1) || ISNEWLINE(off+1))) {
                 off++;
             } else if(CH(off) == closer_char) {
-                /* Success. */
+                /* 따옴표나 괄호를 뺀 제목의 범위를 기록한다. */
                 *p_contents_end = off;
                 *p_end = off+1;
                 *p_end_line_index = line_index;
                 return true;
             } else if(closer_char == _T(')')  &&  CH(off) == _T('(')) {
-                /* ()-style title cannot contain (unescaped '(')) */
+                /* 괄호로 감싼 제목 안의 '('는 역슬래시로 이스케이프해야 한다. */
                 return false;
             }
 
@@ -2417,14 +2419,8 @@ md_is_link_title(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
     return false;
 }
 
-/* Returns 0 if it is not a reference definition.
- *
- * Returns N > 0 if it is a reference definition. N then corresponds to the
- * number of lines forming it). In this case the definition is stored for
- * resolving any links referring to it.
- *
- * Returns -1 in case of an error (out of memory).
- */
+/* 문단 첫머리에서 '[이름]: 주소 "제목"' 형식의 정의를 읽어 저장한다. 성공하면 사용한 줄
+ * 수, 정의가 아니면 0, 할당 오류가 나면 -1을 돌려준다. */
 static int
 md_is_link_reference_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
 {
@@ -2444,19 +2440,19 @@ md_is_link_reference_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lin
     MD_REF_DEF* def = NULL;
     int ret = 0;
 
-    /* Link label. */
+    /* 대괄호 안에서 참조 이름을 읽는다. */
     if(!md_is_link_label(ctx, lines, n_lines, lines[0].beg,
                 &off, &label_contents_line_index, &line_index,
                 &label_contents_beg, &label_contents_end))
         return false;
     label_is_multiline = (label_contents_line_index != line_index);
 
-    /* Colon. */
+    /* 바로 뒤의 콜론이 정의와 일반 참조를 구분한다. */
     if(off >= lines[line_index].end  ||  CH(off) != _T(':'))
         return false;
     off++;
 
-    /* Optional white space with up to one line break. */
+    /* 공백을 건너뛰되 줄바꿈은 한 번만 허용한다. */
     while(off < lines[line_index].end  &&  ISWHITESPACE(off))
         off++;
     if(off >= lines[line_index].end) {
@@ -2466,13 +2462,12 @@ md_is_link_reference_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lin
         off = lines[line_index].beg;
     }
 
-    /* Link destination. */
+    /* 참조할 주소를 읽는다. */
     if(!md_is_link_destination(ctx, off, lines[line_index].end,
                 &off, &dest_contents_beg, &dest_contents_end))
         return false;
 
-    /* (Optional) title. Note we interpret it as an title only if nothing
-     * more follows on its last line. */
+    /* 제목은 선택 사항이다. 제목 뒤에 같은 줄의 다른 내용이 있으면 제목으로 보지 않는다. */
     if(md_is_link_title(ctx, lines + line_index, n_lines - line_index, off,
                 &off, &title_contents_line_index, &tmp_line_index,
                 &title_contents_beg, &title_contents_end)
@@ -2482,14 +2477,14 @@ md_is_link_reference_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lin
         title_contents_line_index += line_index;
         line_index += tmp_line_index;
     } else {
-        /* Not a title. */
+        /* 제목을 읽기 전 위치로 돌아간다. */
         title_is_multiline = false;
         title_contents_beg = off;
         title_contents_end = off;
         title_contents_line_index = 0;
     }
 
-    /* Nothing more can follow on the last line. */
+    /* 정의의 마지막 줄에는 공백 외에 다른 내용이 올 수 없다. */
     if(off < lines[line_index].end)
         return false;
 
@@ -2529,16 +2524,17 @@ md_is_link_reference_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lin
     def->dest_beg = dest_contents_beg;
     def->dest_end = dest_contents_end;
 
-    /* Success. */
+    /* 정의로 소비한 줄 수를 알려 본문에서 제외한다. */
     return line_index + 1;
 
 abort:
-    /* Failure. A non-NULL def is already committed to ctx->ref_def_hashtable,
-     * which owns its label and title and frees them in md_free_ref_defs().
-     * The def == NULL path frees its local label itself, above. */
+    /* def가 만들어졌다면 레이블과 제목은 테이블 소유이므로 md_free_ref_defs()에서
+     * 정리한다. 등록 전 실패한 경우에만 여기서 해제한다. */
     return ret;
 }
 
+/* 인라인 레이블을 정의와 연결한다. 여러 줄짜리 레이블만 임시로 합치고 제목은 정의가 가진
+ * 문자열을 빌려 쓴다. */
 static int
 md_is_link_reference(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
                      OFF beg, OFF end, MD_LINK_ATTR* attr)
@@ -2559,7 +2555,7 @@ md_is_link_reference(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     beg += (CH(beg) == _T('!') ? 2 : 1);
     end--;
 
-    /* Find lines corresponding to the beg and end positions. */
+    /* 시작 위치와 끝 위치가 각각 어느 줄에 속하는지 찾는다. */
     beg_line = md_lookup_line(beg, lines, n_lines, NULL);
     is_multiline = (end > beg_line->end);
 
@@ -2584,7 +2580,8 @@ md_is_link_reference(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
         free(label);
 
     if(def != NULL) {
-        /* See https://github.com/mity/md4c/issues/238 */
+        /* 같은 정의를 여러 번 펼쳐도 출력량이 과도하게 늘지 않도록 예상 크기를 차감한다.
+         * https://github.com/mity/md4c/issues/238 참고. */
         MD_SIZE output_size_estimation = def->entry.label_size + def->title_size + def->dest_end - def->dest_beg;
         if(output_size_estimation < ctx->max_ref_def_output) {
             ctx->max_ref_def_output -= output_size_estimation;
@@ -2599,6 +2596,8 @@ abort:
     return ret;
 }
 
+/* 링크 텍스트 뒤의 '(주소 "제목")' 부분을 읽는다. 마지막 괄호까지 확인해야 인라인 링크가
+ * 된다. */
 static int
 md_is_inline_link_spec(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
                        OFF beg, OFF* p_end, MD_LINK_ATTR* attr)
@@ -2617,7 +2616,7 @@ md_is_inline_link_spec(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     MD_ASSERT(CH(off) == _T('('));
     off++;
 
-    /* Optional white space with up to one line break. */
+    /* 주소 앞의 공백에는 줄바꿈이 한 번까지 올 수 있다. */
     while(off < lines[line_index].end  &&  ISWHITESPACE(off))
         off++;
     if(off >= lines[line_index].end  &&  (off >= ctx->size  ||  ISNEWLINE(off))) {
@@ -2627,7 +2626,7 @@ md_is_inline_link_spec(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
         off = lines[line_index].beg;
     }
 
-    /* Link destination may be omitted, but only when not also having a title. */
+    /* 제목도 없을 때만 목적지를 생략할 수 있다. */
     if(off < ctx->size  &&  CH(off) == _T(')')) {
         attr->dest_beg = off;
         attr->dest_end = off;
@@ -2639,12 +2638,12 @@ md_is_inline_link_spec(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
         return true;
     }
 
-    /* Link destination. */
+    /* 목적지의 시작과 끝을 구한다. */
     if(!md_is_link_destination(ctx, off, lines[line_index].end,
                         &off, &attr->dest_beg, &attr->dest_end))
         return false;
 
-    /* (Optional) title. */
+    /* 주소 뒤에 제목이 있는지 시도한다. */
     if(md_is_link_title(ctx, lines + line_index, n_lines - line_index, off,
                 &off, &title_contents_line_index, &tmp_line_index,
                 &title_contents_beg, &title_contents_end))
@@ -2653,14 +2652,14 @@ md_is_inline_link_spec(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
         title_contents_line_index += line_index;
         line_index += tmp_line_index;
     } else {
-        /* Not a title. */
+        /* 제목이 없으면 주소를 읽은 위치로 되돌린다. */
         title_is_multiline = false;
         title_contents_beg = off;
         title_contents_end = off;
         title_contents_line_index = 0;
     }
 
-    /* Optional whitespace followed with final ')'. */
+    /* 남은 공백을 지나 닫는 괄호까지 확인한다. */
     while(off < lines[line_index].end  &&  ISWHITESPACE(off))
         off++;
     if(off >= lines[line_index].end) {
@@ -2695,6 +2694,7 @@ abort:
     return ret;
 }
 
+/* 여러 줄을 합치느라 할당한 레이블과 제목만 해제하고 정의 테이블을 비운다. */
 static void
 md_free_ref_defs(MD_CTX* ctx)
 {
@@ -2715,116 +2715,67 @@ md_free_ref_defs(MD_CTX* ctx)
 }
 
 
-/******************************************
- ***  Processing Inlines (a.k.a Spans)  ***
- ******************************************/
+/************************************
+ *** 인라인 요소 분석과 콜백 전달 ***
+ ************************************/
 
-/* We process inlines in few phases:
- *
- * (1) We go through the block text and collect all significant characters
- *     which may start/end a span or some other significant position into
- *     ctx->marks[]. Core of this is what md_collect_marks() does.
- *
- *     We also do some very brief preliminary context-less analysis, whether
- *     it might be opener or closer (e.g. of an emphasis span).
- *
- *     This speeds the other steps as we do not need to re-iterate over all
- *     characters anymore.
- *
- * (2) We analyze each potential mark types, in order by their precedence.
- *
- *     In each md_analyze_XXX() function, we re-iterate list of the marks,
- *     skipping already resolved regions (in preceding precedences) and try to
- *     resolve them.
- *
- * (2.1) For trivial marks, which are single (e.g. HTML entity), we just mark
- *       them as resolved.
- *
- * (2.2) For range-type marks, we analyze whether the mark could be closer
- *       and, if yes, whether there is some preceding opener it could satisfy.
- *
- *       If not we check whether it could be really an opener and if yes, we
- *       remember it so subsequent closers may resolve it.
- *
- * (3) Finally, when all marks were analyzed, we render the block contents
- *     by calling MD_RENDERER::text() callback, interrupting by ::enter_span()
- *     or ::close_span() whenever we reach a resolved mark.
- */
+/* 한 블록의 본문을 세 단계로 처리한다. 예를 들어 코드 안의 별표는 강조를 열지 않는다.
+ * 1. md_collect_marks()가 구문에 쓰일 만한 위치를 ctx->marks에 모은다. 주변 문자만으로
+ * 열기와 닫기 후보를 가려 두면 이후에는 원문 전체를 매번 훑지 않아도 된다.
+ * 2. 구문별 분석 함수에서 우선순위가 높은 구문부터 확정한다. 엔티티처럼 단독으로 끝나는
+ * 것은 바로 표시한다. 범위가 있는 기호는 앞의 짝을 먼저 찾고, 닫지 못하면 다음 짝을 위해
+ * 여는 후보로 쌓는다. 이미 확정한 구간은 건너뛴다.
+ * 3. 원문 순서대로 일반 텍스트를 text()에 넘기고, 확정된 경계에서 enter_span()과
+ * leave_span()을 호출한다. */
 
 
-/* The mark structure.
- *
- * '\\': Maybe escape sequence.
- * '\0': NULL char.
- *  '*': Maybe (strong) emphasis start/end.
- *  '_': Maybe (strong) emphasis start/end.
- *  '~': Maybe strikethrough start/end (needs MD_FLAG_STRIKETHROUGH).
- *  '+': Maybe insert start/end (needs MD_FLAG_INSERT)
- *  '`': Maybe code span start/end.
- *  '&': Maybe start of entity.
- *  ';': Maybe end of entity.
- *  '<': Maybe start of raw HTML or autolink.
- *  '>': Maybe end of raw HTML or autolink.
- *  '=': Maybe highlight start/end (needs MD_FLAG_HIGHLIGHT).
- *  '[': Maybe start of link label or link text.
- *  '!': Equivalent of '[' for image.
- *  ']': Maybe end of link label or link text.
- *  '@': Maybe permissive e-mail auto-link (needs MD_FLAG_PERMISSIVEEMAILAUTOLINKS).
- *  ':': Maybe permissive URL auto-link (needs MD_FLAG_PERMISSIVEURLAUTOLINKS).
- *  '.': Maybe permissive WWW auto-link (needs MD_FLAG_PERMISSIVEWWWAUTOLINKS).
- *  'D': Dummy mark, it reserves a space for splitting a previous mark
- *       (e.g. emphasis) or to make more space for storing some special data
- *       related to the preceding mark (e.g. link).
- *
- * Note that not all instances of these chars in the text imply creation of the
- * structure. Only those which have (or may have, after we see more context)
- * the special meaning.
- *
- * (Keep this struct as small as possible to fit as much of them into CPU
- * cache line.)
- */
+/* 마크(MD_MARK)는 문법상 의미가 있을 수 있는 위치만 기록한다. 많이 생성되므로 한 캐시
+ * 줄에 여러 개가 들어가도록 작게 유지한다.
+ * 역슬래시와 NUL은 별도로 처리한다. '*', '_'는 강조, 백틱은 코드의 후보이고 '~', '+',
+ * '='는 확장 옵션에 따라 취소선, 삽입, 하이라이트가 된다.
+ * '&'와 세미콜론은 엔티티, '<'와 '>'는 HTML 또는 자동 링크의 경계다. '[', '!', ']'는
+ * 링크와 이미지에, '@', ':', '.'은 꺾쇠괄호 없는 자동 링크에 쓰인다.
+ * 'D'는 원문에 없는 더미 칸이다. 앞 기호를 둘로 나누거나 링크의 부가 정보를 보관할 여유
+ * 공간으로 쓴다. */
 struct MD_MARK_tag {
     union {
         struct {
             OFF beg;
             OFF end;
         };
-        void* pointer; /* Dummy marks can sometimes store a pointer */
+        void* pointer; /* 더미 칸에는 포인터도 저장할 수 있다. */
     };
 
-    /* For unresolved openers, 'next' may be used to form a stack of
-     * unresolved open openers.
-     *
-     * When resolved with MD_MARK_OPENER/CLOSER flag, next/prev is index of the
-     * respective closer/opener.
-     */
+    /* 짝을 찾기 전에는 next로 여는 후보를 연결한다. 짝이 확정되면 여는 쪽의 next는 닫는
+     * 쪽을, 닫는 쪽의 prev는 여는 쪽을 가리킨다. 둘 다 배열 인덱스다. */
     int prev;
     int next;
     CHAR ch;
     unsigned char flags;
 };
 
-/* Mark flags (these apply to ALL mark types). */
-#define MD_MARK_POTENTIAL_OPENER            0x01  /* Maybe opener. */
-#define MD_MARK_POTENTIAL_CLOSER            0x02  /* Maybe closer. */
-#define MD_MARK_OPENER                      0x04  /* Definitely opener. */
-#define MD_MARK_CLOSER                      0x08  /* Definitely closer. */
-#define MD_MARK_RESOLVED                    0x10  /* Resolved in any definite way. */
+/* 모든 마크에 공통으로 쓰는 상태 비트 */
+#define MD_MARK_POTENTIAL_OPENER            0x01  /* 열기 후보 */
+#define MD_MARK_POTENTIAL_CLOSER            0x02  /* 닫기 후보 */
+#define MD_MARK_OPENER                      0x04  /* 열기로 확정 */
+#define MD_MARK_CLOSER                      0x08  /* 닫기로 확정 */
+#define MD_MARK_RESOLVED                    0x10  /* 해석 완료 */
 
-/* Mark flags specific for just some mark type(s) (so the bits can be reused). */
-#define MD_MARK_EMPH_OC                     0x20  /* Opener/closer mixed candidate. Helper for the "rule of 3". */
+/* 기호별 상태 비트다. 서로 다른 종류에는 같은 비트 값을 재사용한다. */
+#define MD_MARK_EMPH_OC                     0x20  /* 강조의 3의 배수 규칙에 쓰는 양방향 후보 */
 #define MD_MARK_EMPH_MOD3_0                 0x40
 #define MD_MARK_EMPH_MOD3_1                 0x80
 #define MD_MARK_EMPH_MOD3_2                 (0x40 | 0x80)
 #define MD_MARK_EMPH_MOD3_MASK              (0x40 | 0x80)
-#define MD_MARK_AUTOLINK                    0x20  /* Distinguisher for '<', '>'. */
-#define MD_MARK_AUTOLINK_MISSING_MAILTO     0x40  /* For '@' */
-#define MD_MARK_VALIDPERMISSIVEAUTOLINK     0x20  /* For '@', ':', '.'. */
-#define MD_MARK_BRACKET_CANBEIMAGE          0x20  /* For '[', if can be expanded to the left to eat '!'. */
-#define MD_MARK_BRACKET_HASNESTED           0x40  /* For '[' to rule out invalid link labels early. */
-#define MD_MARK_BRACKET_FOOTNOTEREF         0x80  /* For '[', To distinguish footnotes. */
-#define MD_MARK_DUMMY_BRACKET_CONSUMED      0x20  /* For the dummy after '[', opener already paired. */
+#define MD_MARK_AUTOLINK                    0x20  /* '<'와 '>'의 용도 구별 */
+#define MD_MARK_AUTOLINK_MISSING_MAILTO     0x40  /* '@' 앞에 mailto:가 필요함 */
+#define MD_MARK_VALIDPERMISSIVEAUTOLINK     0x20  /* '@', ':', '.'에서 찾은 자동 링크 */
+#define MD_MARK_BRACKET_CANBEIMAGE          0x20  /* '[' 앞의 '!'까지 이미지로 포함 가능 */
+#define MD_MARK_BRACKET_HASNESTED           0x40  /* 중첩된 '['가 있어 레이블 후보에서 제외 */
+#define MD_MARK_BRACKET_FOOTNOTEREF         0x80  /* 일반 링크와 각주 참조를 구분 */
+#define MD_MARK_DUMMY_BRACKET_CONSUMED      0x20  /* '[' 뒤의 더미에 짝을 찾았다고 표시 */
 
+/* 강조 기호의 종류, 양방향 여부, 길이를 3으로 나눈 나머지에 따라 후보 스택을 고른다. */
 static MD_MARKSTACK*
 md_emph_stack(MD_CTX* ctx, MD_CHAR ch, unsigned flags)
 {
@@ -2849,6 +2800,7 @@ md_emph_stack(MD_CTX* ctx, MD_CHAR ch, unsigned flags)
     return stack;
 }
 
+/* 기호에 맞는 스택을 선택한다. 강조는 길이 규칙이 있어 별도로 분류한다. */
 static MD_MARKSTACK*
 md_opener_stack(MD_CTX* ctx, int mark_index)
 {
@@ -2869,6 +2821,7 @@ md_opener_stack(MD_CTX* ctx, int mark_index)
     }
 }
 
+/* 마크 배열을 필요에 따라 늘리고 원문 구간과 후보 상태를 함께 기록한다. */
 static MD_MARK*
 md_add_mark(MD_CTX* ctx)
 {
@@ -2911,6 +2864,7 @@ md_add_mark(MD_CTX* ctx)
         } while(0)
 
 
+/* 기존 맨 위 항목을 next에 연결한 뒤 새 후보를 맨 위에 둔다. */
 static inline void
 md_mark_stack_push(MD_CTX* ctx, MD_MARKSTACK* stack, int mark_index)
 {
@@ -2918,6 +2872,7 @@ md_mark_stack_push(MD_CTX* ctx, MD_MARKSTACK* stack, int mark_index)
     stack->top = mark_index;
 }
 
+/* 맨 위 후보를 꺼내고 그 아래 후보를 새 맨 위로 삼는다. */
 static inline int
 md_mark_stack_pop(MD_CTX* ctx, MD_MARKSTACK* stack)
 {
@@ -2927,8 +2882,7 @@ md_mark_stack_pop(MD_CTX* ctx, MD_MARKSTACK* stack)
     return top;
 }
 
-/* Sometimes, we need to store a pointer into the mark. It can only happen
- * for dummy marks. */
+/* 더미 마크에만 위치 정보 대신 포인터를 저장할 수 있다. */
 static inline void
 md_mark_store_ptr(MD_CTX* ctx, int mark_index, void* ptr)
 {
@@ -2936,6 +2890,7 @@ md_mark_store_ptr(MD_CTX* ctx, int mark_index, void* ptr)
     ctx->marks[mark_index].pointer = ptr;
 }
 
+/* 더미에 보관해 두었던 부가 정보의 주소를 꺼낸다. */
 static inline void*
 md_mark_get_ptr(MD_CTX* ctx, int mark_index)
 {
@@ -2943,13 +2898,14 @@ md_mark_get_ptr(MD_CTX* ctx, int mark_index)
     return ctx->marks[mark_index].pointer;
 }
 
+/* 두 마크를 하나의 인라인 구간으로 확정한다. */
 static inline void
 md_resolve_range(MD_CTX* ctx, int opener_index, int closer_index)
 {
     MD_MARK* opener = &ctx->marks[opener_index];
     MD_MARK* closer = &ctx->marks[closer_index];
 
-    /* Interconnect opener and closer and mark both as resolved. */
+    /* 양쪽에서 상대편을 바로 찾도록 연결하고 해석이 끝났다고 표시한다. */
     opener->next = closer_index;
     closer->prev = opener_index;
 
@@ -2957,8 +2913,7 @@ md_resolve_range(MD_CTX* ctx, int opener_index, int closer_index)
     closer->flags |= MD_MARK_CLOSER | MD_MARK_RESOLVED;
 }
 
-/* Pop all opener records in the activated chains after the given mark.
- * This makes sure, we have no crossing ranges. */
+/* 두 구간이 엇갈리지 않게 모든 스택에서 지정한 위치 이후의 열기 후보를 꺼낸다. */
 static void
 md_pop_openers(MD_CTX* ctx, int opener_index)
 {
@@ -2971,6 +2926,8 @@ md_pop_openers(MD_CTX* ctx, int opener_index)
     }
 }
 
+/* 더 이상 해석하면 안 되는 범위의 마크를 더미로 바꾼다. 배열을 옮기지 않아 다른 인덱스는
+ * 유효하다. */
 static void
 md_disable_marks(MD_CTX* ctx, int mark_index0, int mark_index1)
 {
@@ -2984,6 +2941,7 @@ md_disable_marks(MD_CTX* ctx, int mark_index0, int mark_index1)
     }
 }
 
+/* 활성화한 문법에 필요한 문자만 표에 표시해 평범한 본문을 빠르게 건너뛴다. */
 static void
 md_build_mark_char_map(MD_CTX* ctx)
 {
@@ -3040,6 +2998,7 @@ md_build_mark_char_map(MD_CTX* ctx)
     }
 }
 
+/* 여는 백틱 묶음과 길이가 정확히 같은 닫는 묶음을 찾아 인라인 코드의 범위를 정한다. */
 static int
 md_is_code_span(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
                 MD_MARK* opener, MD_MARK* closer,
@@ -3066,22 +3025,21 @@ md_is_code_span(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
     has_space_after_opener = (opener_end < line_end && CH(opener_end) == _T(' '));
     has_eol_after_opener = (opener_end == line_end);
 
-    /* The caller needs to know end of the opening mark even if we fail. */
+    /* 짝을 찾지 못해도 호출자가 여는 백틱 묶음 전체를 건너뛸 수 있어야 한다. */
     opener->end = opener_end;
 
     mark_len = opener_end - opener_beg;
     if(mark_len > CODESPAN_MARK_MAXLEN)
         return false;
 
-    /* Check whether we already know there is no closer of this length.
-     * If so, re-scan does no sense. This fixes issue #59. */
+    /* 이 길이의 닫는 묶음이 없음을 이미 확인했다면 다시 찾지 않는다. 이슈 #59 참고. */
     if(last_potential_closers[mark_len-1] >= lines[n_lines-1].end  ||
        (*p_reached_paragraph_end  &&  last_potential_closers[mark_len-1] < opener_end))
         return false;
 
     closer_beg = opener_end;
 
-    /* Find closer mark. */
+    /* 길이가 같은 닫는 백틱 묶음을 찾는다. */
     while(true) {
         while(closer_beg < line_end  &&  CH(closer_beg) != _T('`')) {
             if(CH(closer_beg) != _T(' '))
@@ -3093,19 +3051,18 @@ md_is_code_span(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
             closer_end++;
 
         if(closer_end - closer_beg == mark_len) {
-            /* Success. */
+            /* 짝이 맞으므로 닫는 묶음 뒤까지 소비한다. */
             has_space_before_closer = (closer_beg > lines[line_index].beg && CH(closer_beg-1) == _T(' '));
             has_eol_before_closer = (closer_beg == lines[line_index].beg);
             break;
         }
 
         if(closer_end - closer_beg > 0) {
-            /* We have found a back-tick which is not part of the closer. */
+            /* 현재 여는 묶음과 길이가 다른 백틱을 발견했다. */
             has_only_space = false;
 
-            /* But if we eventually fail, remember it as a potential closer
-             * of its own length for future attempts. This mitigates needs for
-             * rescans. */
+            /* 이번 탐색에 실패해도 다른 길이의 후보를 다시 검색하지 않도록 위치를
+             * 기억한다. */
             if(closer_end - closer_beg < CODESPAN_MARK_MAXLEN) {
                 if(closer_beg > last_potential_closers[closer_end - closer_beg - 1])
                     last_potential_closers[closer_end - closer_beg - 1] = closer_beg;
@@ -3115,11 +3072,11 @@ md_is_code_span(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
         if(closer_end >= line_end) {
             line_index++;
             if(line_index >= n_lines) {
-                /* Reached end of the paragraph and still nothing. */
+                /* 문단 끝까지 같은 길이의 묶음이 없다. */
                 *p_reached_paragraph_end = true;
                 return false;
             }
-            /* Try on the next line. */
+            /* 다음 줄에서도 찾는다. */
             line_end = lines[line_index].end;
             closer_beg = lines[line_index].beg;
         } else {
@@ -3127,9 +3084,8 @@ md_is_code_span(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
         }
     }
 
-    /* If there is a space or a new line both after and before the opener
-     * (and if the code span is not made of spaces only), consume one initial
-     * and one trailing space as part of the marks. */
+    /* 코드 양 끝이 공백이나 줄바꿈이고 전체가 공백뿐인 경우가 아니라면 양쪽에서 한 칸씩
+     * 뺀다. */
     if(!has_only_space  &&
        (has_space_after_opener || has_eol_after_opener)  &&
        (has_space_before_closer || has_eol_before_closer))
@@ -3142,9 +3098,9 @@ md_is_code_span(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
         if(has_space_before_closer)
             closer_beg--;
         else {
-            /* Go back to the end of prev line */
+            /* 이전 줄의 끝으로 돌아간다. */
             closer_beg = lines[line_index-1].end;
-            /* But restore any trailing whitespace */
+            /* 줄 분석에서 제외했던 끝 공백은 코드 내용에 포함한다. */
             while(closer_beg < ctx->size  &&  ISBLANK(closer_beg))
                 closer_beg++;
         }
@@ -3161,6 +3117,7 @@ md_is_code_span(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, OFF beg,
     return true;
 }
 
+/* 꺾쇠괄호 사이의 주소가 URI 자동 링크 규칙을 따르는지 확인한다. */
 static int
 md_is_autolink_uri(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -3168,7 +3125,7 @@ md_is_autolink_uri(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
 
     MD_ASSERT(CH(beg) == _T('<'));
 
-    /* Check for scheme. */
+    /* 콜론 앞의 스킴 이름과 길이를 검사한다. */
     if(off >= max_end  ||  !ISALNUM(off))
         return false;
     off++;
@@ -3184,7 +3141,7 @@ md_is_autolink_uri(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
         off++;
     }
 
-    /* Check the path after the scheme. */
+    /* 스킴 뒤에서 주소에 허용되지 않는 문자를 검사한다. */
     while(off < max_end  &&  CH(off) != _T('>')) {
         if(ISCNTRLORWHITESPACE(off)  ||  CH(off) == _T('<'))
             return false;
@@ -3199,6 +3156,7 @@ md_is_autolink_uri(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
     return true;
 }
 
+/* 꺾쇠괄호 안의 이메일 주소를 사용자 이름과 도메인으로 나눠 검사한다. */
 static int
 md_is_autolink_email(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
 {
@@ -3207,25 +3165,21 @@ md_is_autolink_email(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
 
     MD_ASSERT(CH(beg) == _T('<'));
 
-    /* The code should correspond to this regexp:
-            /^[a-zA-Z0-9.!#$%&'*+\/=?^_`{|}~-]+
-            @[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?
-            (?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/
-     */
+    /* 사용자 이름, '@', 점으로 구분된 도메인 이름을 순서대로 읽는다. */
 
-    /* Username (before '@'). */
+    /* '@' 앞에 허용된 문자가 한 개 이상 있어야 한다. */
     while(off < max_end  &&  (ISALNUM(off) || ISANYOF(off, _T(".!#$%&'*+/=?^_`{|}~-"))))
         off++;
     if(off <= beg+1)
         return false;
 
-    /* '@' */
+    /* 두 부분의 경계는 '@'다. */
     if(off >= max_end  ||  CH(off) != _T('@'))
         return false;
     off++;
 
-    /* Labels delimited with '.'; each label is sequence of 1 - 63 alnum
-     * characters or '-', but '-' is not allowed as first or last char. */
+    /* 점으로 나뉜 각 부분은 영숫자와 하이픈 1~63자로 구성한다. 양 끝에는 하이픈이 올 수
+     * 없다. */
     label_len = 0;
     while(off < max_end) {
         if(ISALNUM(off) || (CH(off) == _T('-')  &&  label_len > 0))
@@ -3248,6 +3202,7 @@ md_is_autolink_email(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end)
     return true;
 }
 
+/* URI와 이메일을 구별해 렌더링할 때 mailto:가 필요한지 알려 준다. */
 static int
 md_is_autolink(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end, int* p_missing_mailto)
 {
@@ -3264,6 +3219,8 @@ md_is_autolink(MD_CTX* ctx, OFF beg, OFF max_end, OFF* p_end, int* p_missing_mai
     return false;
 }
 
+/* 블록의 각 줄을 한 번씩 훑어 마크를 모은다. 코드와 HTML처럼 내부를 다시 해석하면 안
+ * 되는 범위는 여기서 확정한다. */
 static int
 md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_mode)
 {
@@ -3281,15 +3238,15 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
             CHAR ch;
 
 #ifdef MD4C_USE_UTF16
-    /* For UTF-16, mark_char_map[] covers only ASCII. */
+    /* UTF-16에서는 ASCII 범위만 표에 들어간다. */
     #define IS_MARK_CHAR(off)   ((CH(off) < SIZEOF_ARRAY(ctx->mark_char_map))  &&  \
                                 (ctx->mark_char_map[(unsigned char) CH(off)]))
 #else
-    /* For 8-bit encodings, mark_char_map[] covers all 256 elements. */
+    /* 8비트 인코딩에서는 모든 바이트 값을 표에서 바로 찾을 수 있다. */
     #define IS_MARK_CHAR(off)   (ctx->mark_char_map[(unsigned char) CH(off)])
 #endif
 
-            /* Optimization: Use some loop unrolling. */
+            /* 평범한 문자를 여러 개씩 검사해 반복문의 분기 횟수를 줄인다. */
             while(off + 3 < line->end  &&  !IS_MARK_CHAR(off+0)  &&  !IS_MARK_CHAR(off+1)
                                        &&  !IS_MARK_CHAR(off+2)  &&  !IS_MARK_CHAR(off+3))
                 off += 4;
@@ -3301,22 +3258,20 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
 
             ch = CH(off);
 
-            /* A backslash escape.
-             * It can go beyond line->end as it may involve escaped new
-             * line to form a hard break. */
+            /* 역슬래시 뒤의 줄바꿈은 강제 줄바꿈이므로 줄 끝 너머도 확인한다. */
             if(ch == _T('\\')  &&  off+1 < ctx->size  &&  (ISPUNCT(off+1) || ISNEWLINE(off+1))) {
-                /* Hard-break cannot be on the last line of the block. */
+                /* 블록 마지막 줄 뒤에는 강제 줄바꿈을 만들지 않는다. */
                 if(!ISNEWLINE(off+1)  ||  line_index+1 < n_lines)
                     ADD_MARK(ch, off, off+2, MD_MARK_RESOLVED);
                 off += 2;
                 continue;
             }
 
-            /* A potential (string) emphasis start/end. */
+            /* 별표와 밑줄은 주변 문자를 보고 강조를 열거나 닫을 수 있는지 판단한다. */
             if(ch == _T('*')  ||  ch == _T('_')) {
                 OFF tmp = off+1;
-                int left_level;     /* What precedes: 0 = whitespace; 1 = punctuation; 2 = other char. */
-                int right_level;    /* What follows: 0 = whitespace; 1 = punctuation; 2 = other char. */
+                int left_level;     /* 왼쪽 문자 분류. 공백 0, 문장 부호 1, 그 밖은 2 */
+                int right_level;    /* 오른쪽도 같은 기준으로 분류한다. */
 
                 while(tmp < line->end  &&  CH(tmp) == ch)
                     tmp++;
@@ -3335,7 +3290,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 else
                     right_level = 2;
 
-                /* Intra-word underscore doesn't have special meaning. */
+                /* 단어 안의 밑줄은 본문으로 남긴다. */
                 if(ch == _T('_')  &&  left_level == 2  &&  right_level == 2) {
                     left_level = 0;
                     right_level = 0;
@@ -3351,10 +3306,8 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                     if(flags == (MD_MARK_POTENTIAL_OPENER | MD_MARK_POTENTIAL_CLOSER))
                         flags |= MD_MARK_EMPH_OC;
 
-                    /* For "the rule of three" we need to remember the original
-                     * size of the mark (modulo three), before we potentially
-                     * split the mark when being later resolved partially by some
-                     * shorter closer. */
+                    /* 묶음을 나눠도 강조의 3의 배수 규칙은 처음 길이에 적용한다. 미리
+                     * 3으로 나눈 나머지를 저장한다. */
                     switch((tmp - off) % 3) {
                         case 0: flags |= MD_MARK_EMPH_MOD3_0; break;
                         case 1: flags |= MD_MARK_EMPH_MOD3_1; break;
@@ -3363,10 +3316,8 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
 
                     ADD_MARK(ch, off, tmp, flags);
 
-                    /* During resolving, multiple asterisks may have to be
-                     * split into independent span start/ends. Consider e.g.
-                     * "**foo* bar*". Therefore we push also some empty dummy
-                     * marks to have enough space for that. */
+                    /* '**foo* bar*'의 첫 별표 두 개는 서로 다른 위치에서 닫힌다. 나중에
+                     * 묶음을 나눌 수 있도록 뒤에 더미 칸을 남긴다. */
                     off++;
                     while(off < tmp) {
                         ADD_MARK('D', off, off, 0);
@@ -3379,7 +3330,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* A potential code span start/end. */
+            /* 백틱 묶음과 짝을 이루는 코드 경계를 찾는다. */
             if(ch == _T('`')) {
                 MD_MARK opener;
                 MD_MARK closer;
@@ -3394,7 +3345,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                     md_resolve_range(ctx, ctx->n_marks-2, ctx->n_marks-1);
                     off = closer.end;
 
-                    /* Advance the current line accordingly. */
+                    /* 코드가 여러 줄이면 현재 줄도 그 끝까지 옮긴다. */
                     if(off > line->end)
                         line = md_lookup_line(off, lines, n_lines, &line_index);
                     continue;
@@ -3404,16 +3355,16 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* A potential entity start. */
+            /* '&'는 엔티티의 시작 후보다. */
             if(ch == _T('&')) {
                 ADD_MARK(ch, off, off+1, MD_MARK_POTENTIAL_OPENER);
                 off++;
                 continue;
             }
 
-            /* A potential entity end. */
+            /* 세미콜론은 엔티티의 끝 후보다. */
             if(ch == _T(';')) {
-                /* We surely cannot be entity unless the previous mark is '&'. */
+                /* 바로 앞 마크가 '&'가 아니면 엔티티를 닫을 수 없다. */
                 if(ctx->n_marks > 0  &&  ctx->marks[ctx->n_marks-1].ch == _T('&'))
                     ADD_MARK(ch, off, off+1, MD_MARK_POTENTIAL_CLOSER);
 
@@ -3421,7 +3372,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* A potential autolink or raw HTML start/end. */
+            /* '<'는 자동 링크나 HTML을 열 수 있다. */
             if(ch == _T('<')) {
                 int is_autolink;
                 OFF autolink_end;
@@ -3431,9 +3382,8 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                     int is_html;
                     OFF html_end;
 
-                    /* Given the nature of the raw HTML, we have to recognize
-                     * it here. Doing so later in md_analyze_lt_gt() could
-                     * open can of worms of quadratic complexity. */
+                    /* HTML 안의 백틱이나 대괄호가 다른 구문을 여는 일을 막으려면 마크를
+                     * 수집하는 시점에 HTML을 먼저 인식해야 한다. */
                     is_html = md_is_html_any(ctx, line, n_lines - line_index, off,
                                     lines[n_lines-1].end, &html_end);
                     if(is_html) {
@@ -3443,7 +3393,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                         ctx->marks[ctx->n_marks-1].prev = ctx->n_marks-2;
                         off = html_end;
 
-                        /* Advance the current line accordingly. */
+                        /* HTML이 끝나는 줄까지 이동한다. */
                         if(off > line->end)
                             line = md_lookup_line(off, lines, n_lines, &line_index);
                         continue;
@@ -3469,7 +3419,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* A potential link, footnote and similar or its part. */
+            /* 링크와 각주 등에 쓰일 대괄호를 기록한다. */
             if(ch == _T('[')  ||  (ch == _T('!') && off+1 < line->end && CH(off+1) == _T('['))) {
                 if(ch == _T('!')) {
                     ADD_MARK(ch, off+1, off+2, MD_MARK_POTENTIAL_OPENER | MD_MARK_BRACKET_CANBEIMAGE);
@@ -3479,8 +3429,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                     off += 1;
                 }
 
-                /* Two dummies to make enough place for data we need if it is
-                 * a link. */
+                /* 링크로 확정될 때 목적지와 제목을 넣을 두 칸을 미리 확보한다. */
                 ADD_MARK('D', off, off, 0);
                 ADD_MARK('D', off, off, 0);
                 continue;
@@ -3491,13 +3440,13 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* A potential permissive e-mail autolink. */
+            /* 꺾쇠괄호 없는 이메일에서 '@'를 기준으로 양쪽을 조사할 후보다. */
             if(ch == _T('@')) {
                 if(line->beg + 1 <= off  &&  ISALNUM(off-1)  &&
                     off + 3 < line->end  &&  ISALNUM(off+1))
                 {
                     ADD_MARK(ch, off, off+1, MD_MARK_POTENTIAL_OPENER);
-                    /* Push a dummy as a reserve for a closer. */
+                    /* 닫는 마크를 넣을 칸을 남긴다. */
                     ADD_MARK('D', line->beg, line->end, 0);
                 }
 
@@ -3505,7 +3454,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* A potential permissive URL autolink. */
+            /* 스킴 뒤의 콜론에서 자동 링크 후보를 찾는다. */
             if(ch == _T(':')) {
                 static const struct {
                     const CHAR* scheme;
@@ -3513,7 +3462,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                     const CHAR* suffix;
                     SZ suffix_size;
                 } scheme_map[] = {
-                    /* In the order from the most frequently used, arguably. */
+                    /* 흔히 쓰이는 스킴부터 비교한다. */
                     { _T("http"), 4,    _T("//"), 2 },
                     { _T("https"), 5,   _T("//"), 2 },
                     { _T("ftp"), 3,     _T("//"), 2 }
@@ -3530,7 +3479,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                         off + 1 + suffix_size < line->end  &&  md_ascii_eq(STR(off+1), suffix, suffix_size))
                     {
                         ADD_MARK(ch, off-scheme_size, off+1+suffix_size, MD_MARK_POTENTIAL_OPENER);
-                        /* Push a dummy as a reserve for a closer. */
+                        /* 주소 끝을 찾은 뒤 닫는 마크로 쓸 자리다. */
                         ADD_MARK('D', line->beg, line->end, 0);
                         off += 1 + suffix_size;
                         break;
@@ -3541,13 +3490,13 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* A potential permissive WWW autolink. */
+            /* 'www.'로 시작하는 주소인지 확인한다. */
             if(ch == _T('.')) {
                 if(line->beg + 3 <= off  &&  md_ascii_eq(STR(off-3), _T("www"), 3)  &&
                    (off-3 == line->beg || ISUNICODEWHITESPACEBEFORE(off-3) || ISUNICODEPUNCTBEFORE(off-3)))
                 {
                     ADD_MARK(ch, off-3, off+1, MD_MARK_POTENTIAL_OPENER);
-                    /* Push a dummy as a reserve for a closer. */
+                    /* 닫는 마크를 위한 더미 칸을 둔다. */
                     ADD_MARK('D', line->beg, line->end, 0);
                     off++;
                     continue;
@@ -3557,13 +3506,9 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* We may need pipes for tables (cell delimiter), for wiki-links
-             * Note we coalesce spans of pipes into a single mark.
-             *
-             *  - Tables may use spans of any length.
-             *  - Wiki-links use only (unresolved) spans of length 1.
-             *  - Spoilers use use only (unresolved) spans of length 2.
-             */
+            /* 연속된 세로줄은 마크 하나로 모은다. 표에서는 길이에 상관없이 셀을 나눌 수
+             * 있다. 아직 쓰이지 않은 세로줄이 하나면 위키 링크 구분자, 두 개면 스포일러
+             * 경계가 될 수 있다. */
             if(ch == _T('|')) {
                 OFF tmp = off + 1;
                 while(tmp < line->end  &&  CH(tmp) == ch)
@@ -3577,21 +3522,20 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* A potential superscript, highlight, or insert */
+            /* 위 첨자, 하이라이트, 삽입 표시의 경계 후보다. */
             if(ISANYOF3_(ch, _T('='), _T('+'), _T('^'))) {
                 OFF tmp = off + 1;
 
                 while(tmp < line->end && CH(tmp) == ch)
                     tmp++;
 
-                /* Only a single caret is a superscript.
-                 * Only two equals signs form a highlight.
-                 * Only two plus signs form a insert. */
+                /* 위 첨자는 '^' 한 개, 하이라이트는 '=' 두 개, 삽입은 '+' 두 개일 때만
+                 * 성립한다. */
                 if((ISANYOF2_(ch, _T('='), _T('+')) && tmp - off == 2) ||
                   (ch == _T('^') && tmp - off == 1)) {
                     unsigned flags = MD_MARK_POTENTIAL_OPENER | MD_MARK_POTENTIAL_CLOSER;
 
-                    /* Cannot open before whitespace; cannot close after whitespace. */
+                    /* 바로 뒤가 공백이면 열 수 없고 바로 앞이 공백이면 닫을 수 없다. */
                     if(tmp >= line->end  ||  ISUNICODEWHITESPACE(tmp))
                         flags &= ~MD_MARK_POTENTIAL_OPENER;
                     if(off == line->beg  ||  ISUNICODEWHITESPACEBEFORE(off))
@@ -3604,7 +3548,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* A potential strikethrough/subscript start/end. */
+            /* 물결표는 취소선 또는 아래 첨자를 나타낼 수 있다. */
             if(ch == _T('~')) {
                 OFF tmp = off + 1;
 
@@ -3612,8 +3556,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                     tmp++;
 
                 if(tmp - off == 1  &&  (ctx->parser.flags & MD_FLAG_SUBSCRIPTS)) {
-                    /* Subscript: can open after any non-whitespace, cannot open
-                     * before whitespace; cannot close after whitespace. */
+                    /* 아래 첨자 안쪽의 첫 문자와 마지막 문자는 공백일 수 없다. */
                     unsigned flags = MD_MARK_POTENTIAL_OPENER | MD_MARK_POTENTIAL_CLOSER;
 
                     if(tmp >= line->end  ||  ISUNICODEWHITESPACE(tmp))
@@ -3623,7 +3566,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                     if(flags != 0)
                         ADD_MARK(ch, off, tmp, flags);
                 } else if(tmp - off <= 2  &&  (ctx->parser.flags & MD_FLAG_STRIKETHROUGH)) {
-                    /* Strikethrough: standard GFM left/right-flanking rules. */
+                    /* 취소선은 GitHub 방식에 따라 양옆의 공백과 문장 부호를 검사한다. */
                     unsigned flags = MD_MARK_POTENTIAL_OPENER | MD_MARK_POTENTIAL_CLOSER;
 
                     if(off > line->beg  &&  !ISUNICODEWHITESPACEBEFORE(off)  &&  !ISUNICODEPUNCTBEFORE(off))
@@ -3638,7 +3581,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* A potential equation start/end. */
+            /* 달러 기호는 수식의 경계 후보다. */
             if(ch == _T('$')) {
                 OFF tmp = off + 1;
 
@@ -3660,7 +3603,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* Turn non-trivial whitespace into single space. */
+            /* 공백 축약 옵션에 따라 연속된 공백 등을 한 칸으로 바꾼다. */
             if(ISWHITESPACE_(ch)) {
                 OFF tmp = off+1;
 
@@ -3674,7 +3617,7 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 continue;
             }
 
-            /* NULL character. */
+            /* NUL은 일반 텍스트와 따로 전달한다. */
             if(ch == _T('\0')) {
                 ADD_MARK(ch, off, off+1, MD_MARK_RESOLVED);
                 off++;
@@ -3685,29 +3628,19 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
         }
     }
 
-    /* Add a dummy mark at the end of the mark vector to simplify
-     * process_inlines(). */
+    /* 마지막에 더미를 두어 md_process_inlines()가 블록 끝도 같은 방식으로 처리하게 한다. */
     ADD_MARK(127, ctx->size, ctx->size, MD_MARK_RESOLVED);
 
 abort:
     return ret;
 }
 
+/* 대괄호의 짝과 중첩 관계만 먼저 기록한다. */
 static void
 md_analyze_bracket(MD_CTX* ctx, int mark_index)
 {
-    /* We cannot really resolve links here as for that we would need
-     * more context. E.g. a following pair of brackets (reference link),
-     * or enclosing pair of brackets (if the inner is the link, the outer
-     * one cannot be.)
-     *
-     * Therefore we here only construct a list of '[' ']' pairs ordered by
-     * position of the closer. This allows us to analyze what is or is not
-     * link in the right order, from inside to outside in case of nested
-     * brackets.
-     *
-     * The resolving itself is deferred to md_resolve_brackets().
-     */
+    /* '[본문]' 뒤에 참조 레이블이 올 수도 있고 '(주소)'가 올 수도 있다. 지금은 짝만 찾고
+     * 링크의 종류는 뒤에서 정한다. */
 
     MD_MARK* mark = &ctx->marks[mark_index];
 
@@ -3715,8 +3648,8 @@ md_analyze_bracket(MD_CTX* ctx, int mark_index)
         if(BRACKET_OPENERS.top >= 0)
             ctx->marks[BRACKET_OPENERS.top].flags |= MD_MARK_BRACKET_HASNESTED;
 
-        /* Retain the parent even after the initial pairing. A bracket in a
-         * link destination may later be disabled, freeing its closer. */
+        /* 주소 안의 대괄호가 무효가 되면 닫는 쪽의 짝을 다시 찾아야 하므로 바깥 후보로
+         * 가는 연결을 남긴다. */
         ctx->marks[mark_index+1].next = BRACKET_OPENERS.top;
         md_mark_stack_push(ctx, &BRACKET_OPENERS, mark_index);
         return;
@@ -3726,11 +3659,11 @@ md_analyze_bracket(MD_CTX* ctx, int mark_index)
         int opener_index = md_mark_stack_pop(ctx, &BRACKET_OPENERS);
         MD_MARK* opener = &ctx->marks[opener_index];
 
-        /* Interconnect the opener and closer. */
+        /* 두 괄호가 서로를 가리키게 한다. */
         opener->next = mark_index;
         mark->prev = opener_index;
 
-        /* Queue closers so reassigning an opener does not change the queue. */
+        /* 여는 쪽이 바뀌어도 처리 순서가 유지되도록 닫는 쪽을 대기열에 넣는다. */
         if(ctx->unresolved_link_tail >= 0)
             ctx->marks[ctx->unresolved_link_tail].next = mark_index;
         else
@@ -3740,8 +3673,8 @@ md_analyze_bracket(MD_CTX* ctx, int mark_index)
     }
 }
 
-/* Find an opener which has neither been disabled nor consumed by a closer.
- * Compress the parent chain to avoid repeatedly visiting discarded openers. */
+/* 아직 사용 가능한 여는 대괄호를 찾는다. 지나온 경로를 줄여 다음 탐색에서 무효화된
+ * 후보를 다시 거치지 않게 한다. */
 static int
 md_bracket_opener(MD_CTX* ctx, int opener_index)
 {
@@ -3760,13 +3693,11 @@ md_bracket_opener(MD_CTX* ctx, int opener_index)
     return index;
 }
 
-/* Forward declaration. */
+/* 링크 내부를 분석하는 함수는 아래에서 정의한다. */
 static void md_analyze_link_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
                                      int mark_beg, int mark_end);
 
-/* Try to resolve a bracket pair as a wiki link '[[destination]]' or
- * '[[destination|label]]'.
- * Returns true if resolved, false if not a wiki link, -1 on error. */
+/* '[[목적지]]'와 '[[목적지|표시할 글]]' 형태의 위키 링크를 판별한다. */
 static int
 md_resolve_bracket_wikilink(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
                             int opener_index, int closer_index,
@@ -3788,13 +3719,12 @@ md_resolve_bracket_wikilink(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
        next_closer == NULL  ||  next_closer->ch != _T(']')  ||  next_closer->end - next_closer->beg != 1)
         return false;
 
-    /* Check that the next_opener and next_closer are nested properly. */
+    /* 대괄호 두 쌍이 올바른 순서로 중첩됐는지 검사한다. */
     if(next_opener->beg != opener->beg - 1  ||  next_closer->beg != closer->beg + 1)
         return false;
 
-    /* We don't allow destination to be longer than 100 characters.
-     * Lets scan to see whether there is '|'. (If not then the whole
-     * wiki-link has to be below the 100 characters.) */
+    /* 목적지는 MD_CHAR 기준 최대 100칸이다. 세로줄이 없으면 안쪽 전체를 목적지와 표시
+     * 텍스트로 함께 쓴다. */
     delim_index = opener_index + 1;
     while(delim_index < closer_index) {
         MD_MARK* m = &ctx->marks[delim_index];
@@ -3816,7 +3746,7 @@ md_resolve_bracket_wikilink(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     if(dest_end - dest_beg == 0 || dest_end - dest_beg > 100)
         return false;
 
-    /* There may not be any new line in the destination. */
+    /* 목적지에는 줄바꿈이 올 수 없다. */
     for(off = dest_beg; off < dest_end; off++) {
         if(ISNEWLINE(off))
             return false;
@@ -3830,7 +3760,7 @@ md_resolve_bracket_wikilink(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
             delim->flags |= MD_MARK_RESOLVED;
             opener->end = delim->beg;
         } else {
-            /* The pipe is just before the closer: [[foo|]] */
+            /* '[[foo|]]'처럼 구분자 바로 뒤에서 링크가 닫힌다. */
             md_disable_marks(ctx, opener_index+1, closer_index);
             closer->beg = delim->beg;
         }
@@ -3850,7 +3780,7 @@ md_resolve_bracket_wikilink(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     return true;
 }
 
-/* Resolve footnote references [^label] in the current block. */
+/* 이 블록의 '[^이름]'을 미리 모아 둔 각주 정의와 연결한다. */
 static int
 md_resolve_bracket_footnote(MD_CTX* ctx, MD_MARK* opener, MD_MARK* closer,
                             OFF* last_link_beg, OFF* last_link_end,
@@ -3867,22 +3797,22 @@ md_resolve_bracket_footnote(MD_CTX* ctx, MD_MARK* opener, MD_MARK* closer,
 
     closer = &ctx->marks[opener->next];
 
-    /* Verify the label satisfies the label rules. */
+    /* 일반 링크보다 엄격한 각주 레이블 조건을 적용한다. */
     label_beg = opener->end + 1;
     if(!md_is_footnote_label(ctx, label_beg, &label_end)  ||  label_end != closer->beg)
         return false;
 
     if(label_beg >= label_end)
-        return false;   /* empty label */
+        return false;   /* 빈 레이블은 제외한다. */
 
     def = md_lookup_footnote_def(ctx, STR(label_beg), label_end - label_beg);
     if(def == NULL)
         return false;
 
-    /* Expand the opener to eat the '^' only for a resolved footnote. */
+    /* 각주로 확정한 경우에만 '^'까지 여는 기호에 포함한다. */
     opener->end = label_beg;
 
-    /* Assign index on first reference. */
+    /* 정의가 나온 순서가 아니라 본문에서 처음 인용한 순서대로 번호를 준다. */
     if(def->index == 0) {
         def->index = ++ctx->next_footnote_index;
         if(ctx->footnote_order != NULL)
@@ -3890,13 +3820,13 @@ md_resolve_bracket_footnote(MD_CTX* ctx, MD_MARK* opener, MD_MARK* closer,
     }
     def->ref_count++;
 
-    /* Store the public callback details in the dummy mark after the opener. */
+    /* 여는 마크 다음 칸에 콜백으로 전달할 번호와 인용 정보를 보관한다. */
     index_mark = opener + 1;
     MD_ASSERT(index_mark->ch == _T('D'));
     index_mark->beg = def->index;
     index_mark->end = def->ref_count;
 
-    /* Mark as resolved. */
+    /* 이 대괄호 쌍을 다른 구문으로 해석하지 않도록 확정한다. */
     opener->flags |= MD_MARK_OPENER | MD_MARK_RESOLVED | MD_MARK_BRACKET_FOOTNOTEREF;
     closer->flags |= MD_MARK_CLOSER | MD_MARK_RESOLVED | MD_MARK_BRACKET_FOOTNOTEREF;
     *last_link_beg = opener->beg;
@@ -3906,8 +3836,8 @@ md_resolve_bracket_footnote(MD_CTX* ctx, MD_MARK* opener, MD_MARK* closer,
     return true;
 }
 
-/* Try to resolve a bracket pair as a CommonMark link or image.
- * Returns -1 on error, 0 otherwise. */
+/* 대괄호 쌍이 CommonMark 링크나 이미지인지 검사한다. 오류가 나면 -1, 그 밖에는 0을
+ * 반환한다. */
 static int
 md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
                         int opener_index, int closer_index,
@@ -3922,11 +3852,11 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
 
     if(next_opener != NULL  &&  next_opener->beg == closer->end) {
         if(next_closer->beg > closer->end + 1) {
-            /* Might be full reference link. */
+            /* '[본문][이름]'처럼 별도의 레이블이 있는지 살핀다. */
             if(!(next_opener->flags & MD_MARK_BRACKET_HASNESTED))
                 is_link = md_is_link_reference(ctx, lines, n_lines, next_opener->beg, next_closer->end, &attr);
         } else {
-            /* Might be shortcut reference link. */
+            /* 두 번째 괄호가 비어 있는 '[이름][]'은 앞의 텍스트를 참조 이름으로 쓴다. */
             if(!(opener->flags & MD_MARK_BRACKET_HASNESTED))
                 is_link = md_is_link_reference(ctx, lines, n_lines, opener->beg, closer->end, &attr);
         }
@@ -3935,21 +3865,19 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
             return -1;
 
         if(is_link) {
-            /* Eat the 2nd "[...]". */
+            /* 두 번째 대괄호 쌍까지 링크 범위에 넣는다. */
             closer->end = next_closer->end;
 
-            /* Do not analyze the label as a standalone link in the next
-             * iteration. */
+            /* 다음 순회에서 방금 사용한 레이블을 독립된 링크로 다시 읽지 않는다. */
             *p_next_index = ctx->marks[*p_next_index].next;
 
-            /* The consumed label cannot participate in inline span
-             * resolution. */
+            /* 참조 이름 안의 기호는 인라인 요소로 해석하지 않는다. */
             md_disable_marks(ctx, (int) (next_opener - ctx->marks),
                              (int) (next_closer - ctx->marks) + 1);
         }
     } else {
         if(closer->end < ctx->size  &&  CH(closer->end) == _T('(')) {
-            /* Might be inline link. */
+            /* 대괄호 뒤에 목적지가 직접 오는 인라인 링크를 시도한다. */
             OFF inline_link_end = UINT_MAX;
             int following_mark_index = closer_index + 1;
 
@@ -3957,8 +3885,8 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
             if(is_link < 0)
                 return -1;
 
-            /* Check the closing ')' is not inside an already resolved range
-             * (i.e. a range with a higher priority), e.g. a code span. */
+            /* 마지막 ')'가 코드처럼 우선순위가 높은 다른 구간 안에 있으면 링크를 닫을 수
+             * 없다. */
             if(is_link) {
                 while(following_mark_index < ctx->n_marks) {
                     MD_MARK* mark = &ctx->marks[following_mark_index];
@@ -3967,7 +3895,7 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
                         break;
                     if((mark->flags & (MD_MARK_OPENER | MD_MARK_RESOLVED)) == (MD_MARK_OPENER | MD_MARK_RESOLVED)) {
                         if(ctx->marks[mark->next].beg >= inline_link_end) {
-                            /* Cancel the link status. */
+                            /* 링크 판정을 취소한다. */
                             if(attr.title_needs_free)
                                 free(attr.title);
                             is_link = false;
@@ -3982,14 +3910,14 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
             }
 
             if(is_link) {
-                /* Eat the "(...)" */
+                /* 괄호 안의 주소와 제목까지 링크가 차지한다. */
                 closer->end = inline_link_end;
                 md_disable_marks(ctx, closer_index+1, following_mark_index);
             }
         }
 
         if(!is_link) {
-            /* Might be collapsed reference link. */
+            /* 인라인 주소가 없거나 해석에 실패하면 '[이름]'만으로 참조 정의를 찾는다. */
             if(!(opener->flags & MD_MARK_BRACKET_HASNESTED))
                 is_link = md_is_link_reference(ctx, lines, n_lines, opener->beg, closer->end, &attr);
             if(is_link < 0)
@@ -3998,19 +3926,18 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     }
 
     if(is_link) {
-        /* Resolve the brackets as a link. */
+        /* 이 괄호 쌍을 링크 또는 이미지로 확정한다. */
         opener->flags |= MD_MARK_OPENER | MD_MARK_RESOLVED;
         closer->flags |= MD_MARK_CLOSER | MD_MARK_RESOLVED;
 
-        /* If it is a link, we store the destination and title in the two
-         * dummy marks after the opener. */
+        /* 여는 마크 뒤의 두 칸에 목적지와 제목을 저장한다. */
         MD_ASSERT(ctx->marks[opener_index+1].ch == _T('D'));
         ctx->marks[opener_index+1].beg = attr.dest_beg;
         ctx->marks[opener_index+1].end = attr.dest_end;
 
         MD_ASSERT(ctx->marks[opener_index+2].ch == _T('D'));
         md_mark_store_ptr(ctx, opener_index+2, attr.title);
-        /* The title might or might not have been allocated for us. */
+        /* 따로 할당한 제목만 나중에 해제하도록 등록한다. */
         if(attr.title_needs_free)
             md_mark_stack_push(ctx, &ctx->ptr_stack, opener_index+2);
         ctx->marks[opener_index+2].prev = attr.title_size;
@@ -4025,9 +3952,7 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
 
         md_analyze_link_contents(ctx, lines, n_lines, opener_index+1, closer_index);
 
-        /* If the link text is formed by nothing but permissive autolink,
-         * suppress the autolink.
-         * See https://github.com/mity/md4c/issues/152 for more info. */
+        /* 링크 텍스트 전체가 자동 링크로도 인식되면 바깥 링크만 남긴다. 이슈 #152 참고. */
         if(ctx->parser.flags & MD_FLAG_PERMISSIVEAUTOLINKS) {
             MD_MARK* first_nested;
 
@@ -4035,9 +3960,8 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
             while(first_nested->ch == _T('D')  &&  first_nested < closer)
                 first_nested++;
 
-            /* Note the autolink closer is not necessarily the last mark
-             * before the closer bracket: Resolved entity or escape marks
-             * may live inside the autolink. */
+            /* URL 안에 엔티티나 이스케이프가 끼면 닫는 대괄호 직전의 마크가 자동 링크의
+             * 끝과 다를 수 있다. */
             if((first_nested->flags & MD_MARK_RESOLVED)  &&
                first_nested->beg == opener->end  &&
                ISANYOF_(first_nested->ch, _T("@:."))  &&
@@ -4056,7 +3980,7 @@ md_resolve_bracket_link(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     return 0;
 }
 
-/* Resolve bracket pairs as links, wiki links, or (in a 2nd pass) footnotes. */
+/* 대괄호 쌍이 각주, 위키 링크, 일반 링크 또는 이미지인지 판별한다. */
 static int
 md_resolve_brackets(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
 {
@@ -4067,8 +3991,7 @@ md_resolve_brackets(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
     OFF last_img_end = 0;
     int ret;
 
-    /* Note we here analyze from inner to outer as the marks are ordered
-     * by closer->beg. */
+    /* 닫는 괄호의 위치순으로 처리하면 안쪽 쌍부터 확정할 수 있다. */
     while(closer_index >= 0) {
         MD_MARK* closer = &ctx->marks[closer_index];
         int opener_index = md_bracket_opener(ctx, closer->prev);
@@ -4078,8 +4001,7 @@ md_resolve_brackets(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
         MD_MARK* next_closer;
 
         if(closer->ch == _T('D')  ||  opener_index < 0) {
-            /* We could have this disabled in previous iterations, and
-             * processing would be just burning CPU cycles. */
+            /* 앞선 단계에서 무효가 된 후보는 건너뛴다. */
             closer_index = next_index;
             continue;
         }
@@ -4100,15 +4022,14 @@ md_resolve_brackets(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
             next_closer = NULL;
         }
 
-        /* We can perhaps be an image? */
+        /* 바로 앞의 '!'까지 포함하면 이미지가 되는지 확인한다. */
         if(opener->flags & MD_MARK_BRACKET_CANBEIMAGE) {
             opener->ch = _T('!');
             opener->beg--;
         }
 
-        /* If nested ("[ [ ] ]"), we need to make sure that:
-         *   - The outer does not end inside of (...) belonging to the inner.
-         *   - The outer cannot be link if the inner is link (but this does not apply to images). */
+        /* 바깥 괄호가 안쪽 링크의 주소 중간에서 끝나면 안 된다. 링크 안에 다른 링크를
+         * 넣을 수 없지만 이미지에는 이 제한이 적용되지 않는다. */
         if((opener->beg < last_link_beg  &&  closer->end < last_link_end)  ||
            (opener->beg < last_img_beg  &&  closer->end < last_img_end)  ||
            (opener->beg < last_link_end  &&  opener->ch != _T('!')))
@@ -4144,8 +4065,7 @@ md_resolve_brackets(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
     return 0;
 }
 
-/* Analyze whether the mark '&' starts a HTML entity.
- * If so, update its flags as well as flags of corresponding closer ';'. */
+/* '&'에서 시작하는 엔티티가 맞으면 끝의 세미콜론과 함께 확정한다. */
 static void
 md_analyze_entity(MD_CTX* ctx, int mark_index)
 {
@@ -4153,13 +4073,8 @@ md_analyze_entity(MD_CTX* ctx, int mark_index)
     MD_MARK* closer;
     OFF off;
 
-    /* Cannot be entity if there is no closer as the next mark.
-     * (Any other mark between would mean strange character which cannot be
-     * part of the entity.
-     *
-     * So we can do all the work on '&' and do not call this later for the
-     * closing mark ';'.
-     */
+    /* 다음 마크가 세미콜론이어야 한다. 사이에 다른 마크가 있다면 엔티티에 허용되지 않는
+     * 문자가 있다는 뜻이다. */
     if(mark_index + 1 >= ctx->n_marks)
         return;
     closer = &ctx->marks[mark_index+1];
@@ -4174,14 +4089,14 @@ md_analyze_entity(MD_CTX* ctx, int mark_index)
     }
 }
 
+/* 다른 구문에서 소비하지 않은 세로줄로 표의 셀 경계를 잡는다. */
 static void
 md_analyze_table_cell_boundary(MD_CTX* ctx, int mark_index)
 {
     MD_MARK* mark = &ctx->marks[mark_index];
 
-    /* FIXME: With MD_FLAG_SPOILERS, we reserve double "||" for spoiler marks
-     * (potentially inside the table). But is it worth it the incompatibility
-     * with GFM? Perhaps it would be better to disallow spoilers in a table? */
+    /* FIXME 스포일러 옵션을 켜면 세로줄 두 개를 스포일러에 예약한다. 빈 셀 표기와
+     * 충돌하는 이 규칙은 재검토가 필요하다. */
     if((ctx->parser.flags & MD_FLAG_SPOILERS) && mark->end - mark->beg == 2)
         return;
 
@@ -4196,10 +4111,8 @@ md_analyze_table_cell_boundary(MD_CTX* ctx, int mark_index)
     ctx->n_table_cell_boundaries += mark->end - mark->beg;
 }
 
-/* Split a longer mark into two. The new mark takes the given count of
- * characters. May only be called if an adequate number of dummy 'D' marks
- * follows.
- */
+/* 긴 강조 마크에서 필요한 개수만큼 떼어 새 마크를 만든다. 수집할 때 남겨 둔 더미 칸이
+ * 충분해야 한다. */
 static int
 md_split_emph_mark(MD_CTX* ctx, int mark_index, SZ n)
 {
@@ -4217,12 +4130,13 @@ md_split_emph_mark(MD_CTX* ctx, int mark_index, SZ n)
     return new_mark_index;
 }
 
+/* 별표와 밑줄 묶음에서 짝이 맞는 길이만큼 소비해 강조의 중첩 구조를 만든다. */
 static void
 md_analyze_emph(MD_CTX* ctx, int mark_index)
 {
     MD_MARK* mark = &ctx->marks[mark_index];
 
-    /* If we can be a closer, try to resolve with the preceding opener. */
+    /* 닫을 수 있다면 먼저 앞의 여는 후보와 연결해 본다. */
     if(mark->flags & MD_MARK_POTENTIAL_CLOSER) {
         MD_MARK* opener = NULL;
         int opener_index = 0;
@@ -4232,7 +4146,8 @@ md_analyze_emph(MD_CTX* ctx, int mark_index)
 
         n_opener_stacks = 0;
 
-        /* Apply the rule of 3 */
+        /* 둘 중 한쪽이 열기와 닫기 모두 가능하면 길이 합이 3의 배수인 조합을 제외한다.
+         * 두 길이가 각각 3의 배수인 경우는 허용한다. */
         opener_stacks[n_opener_stacks++] = md_emph_stack(ctx, mark->ch, MD_MARK_EMPH_MOD3_0 | MD_MARK_EMPH_OC);
         if((flags & MD_MARK_EMPH_MOD3_MASK) != MD_MARK_EMPH_MOD3_2)
             opener_stacks[n_opener_stacks++] = md_emph_stack(ctx, mark->ch, MD_MARK_EMPH_MOD3_1 | MD_MARK_EMPH_OC);
@@ -4244,7 +4159,7 @@ md_analyze_emph(MD_CTX* ctx, int mark_index)
         if(!(flags & MD_MARK_EMPH_OC)  ||  (flags & MD_MARK_EMPH_MOD3_MASK) != MD_MARK_EMPH_MOD3_1)
             opener_stacks[n_opener_stacks++] = md_emph_stack(ctx, mark->ch, MD_MARK_EMPH_MOD3_2);
 
-        /* Opener is the most recent mark from the allowed stacks. */
+        /* 허용된 스택들 중 가장 최근에 나온 여는 기호를 택한다. */
         for(i = 0; i < n_opener_stacks; i++) {
             if(opener_stacks[i]->top >= 0) {
                 int m_index = opener_stacks[i]->top;
@@ -4257,7 +4172,7 @@ md_analyze_emph(MD_CTX* ctx, int mark_index)
             }
         }
 
-        /* Resolve, if we have found matching opener. */
+        /* 짝의 길이가 다르면 긴 쪽을 나눠서 연결한다. */
         if(opener != NULL) {
             SZ opener_size = opener->end - opener->beg;
             SZ closer_size = mark->end - mark->beg;
@@ -4276,11 +4191,12 @@ md_analyze_emph(MD_CTX* ctx, int mark_index)
         }
     }
 
-    /* If we could not resolve as closer, we may be yet be an opener. */
+    /* 닫는 데 쓰지 못한 마크는 여는 후보로 남길 수 있다. */
     if(mark->flags & MD_MARK_POTENTIAL_OPENER)
         md_mark_stack_push(ctx, md_emph_stack(ctx, mark->ch, mark->flags), mark_index);
 }
 
+/* 구분자 종류와 길이로 짝을 찾는 인라인 확장 문법의 공통 처리다. */
 static void
 md_analyze_generic(MD_CTX* ctx, int mark_index)
 {
@@ -4299,26 +4215,26 @@ md_analyze_generic(MD_CTX* ctx, int mark_index)
         md_mark_stack_push(ctx, stack, mark_index);
 }
 
+/* 달러 기호의 개수로 인라인 수식과 별도 표시 수식의 경계를 구분한다. */
 static void
 md_analyze_dollar(MD_CTX* ctx, int mark_index)
 {
     MD_MARK* mark = &ctx->marks[mark_index];
 
     if((mark->flags & MD_MARK_POTENTIAL_CLOSER)  &&  DOLLAR_OPENERS.top >= 0) {
-        /* If the potential closer has a non-matching number of $, discard */
+        /* 여는 쪽과 달러 기호 개수가 다르면 이 기호로 닫지 않는다. */
         MD_MARK* opener = &ctx->marks[DOLLAR_OPENERS.top];
         int opener_index = DOLLAR_OPENERS.top;
         MD_MARK* closer = mark;
         int closer_index = mark_index;
 
         if(opener->end - opener->beg == closer->end - closer->beg) {
-            /* We are the matching closer */
+            /* 같은 길이의 닫는 기호를 찾았다. */
             md_pop_openers(ctx, opener_index);
             md_disable_marks(ctx, opener_index+1, closer_index);
             md_resolve_range(ctx, opener_index, closer_index);
 
-            /* Discard all pending openers: Latex math span do not allow
-             * nesting. */
+            /* 수식 안에서는 중첩을 허용하지 않으므로 남은 여는 후보를 버린다. */
             DOLLAR_OPENERS.top = -1;
             return;
         }
@@ -4328,6 +4244,7 @@ md_analyze_dollar(MD_CTX* ctx, int mark_index)
         md_mark_stack_push(ctx, &DOLLAR_OPENERS, mark_index);
 }
 
+/* 왼쪽으로 이동하며 이미 다른 구문에 쓰인 마크가 있는지 확인한다. */
 static MD_MARK*
 md_scan_left_for_resolved_mark(MD_CTX* ctx, MD_MARK* mark_from, OFF off, MD_MARK** p_cursor)
 {
@@ -4350,6 +4267,7 @@ md_scan_left_for_resolved_mark(MD_CTX* ctx, MD_MARK* mark_from, OFF off, MD_MARK
     return NULL;
 }
 
+/* 오른쪽도 탐색 위치를 기억해 같은 마크를 반복해서 조사하지 않는다. */
 static MD_MARK*
 md_scan_right_for_resolved_mark(MD_CTX* ctx, MD_MARK* mark_from, OFF off, MD_MARK** p_cursor)
 {
@@ -4372,6 +4290,7 @@ md_scan_right_for_resolved_mark(MD_CTX* ctx, MD_MARK* mark_from, OFF off, MD_MAR
     return NULL;
 }
 
+/* 자동 링크의 사용자 이름이나 호스트를 구분자로 나눠 읽고 유효한 부분의 개수를 센다. */
 static int
 md_analyze_permissive_autolink_segment(MD_CTX* ctx, OFF off, OFF end, OFF* p_end,
             int scan_backwards, MD_CHAR component_delim, const MD_CHAR* word_extra,
@@ -4392,8 +4311,7 @@ md_analyze_permissive_autolink_segment(MD_CTX* ctx, OFF off, OFF end, OFF* p_end
         if(scan_backwards)
             off--;
 
-        /* Only accept extra and delimiter characters if they're not part of a
-         * resolved mark. */
+        /* 추가 문자나 구분자가 이미 다른 구문에 쓰였다면 주소에 넣지 않는다. */
         if(!ISALNUM(off)  &&  !ISWHITESPACE(off)) {
             if((!scan_backwards && md_scan_right_for_resolved_mark(ctx, *p_cursor, off, p_cursor) != NULL)  ||
                (scan_backwards && md_scan_left_for_resolved_mark(ctx, *p_cursor, off, p_cursor) != NULL)) {
@@ -4403,8 +4321,7 @@ md_analyze_permissive_autolink_segment(MD_CTX* ctx, OFF off, OFF end, OFF* p_end
             }
         }
 
-        /* The autolink can be _inside_ brackets so we disallow unbalanced bracket pairs in the URL.
-         * (Note the brackets are not allowed in e-mail username, so we happily skip this in that case.) */
+        /* 자동 링크가 괄호로 둘러싸인 경우 바깥 괄호까지 포함하지 않도록 짝을 센다. */
         if(!scan_backwards) {
             if(CH(off) == _T('(')) {
                 n_open_brackets++;
@@ -4441,7 +4358,7 @@ md_analyze_permissive_autolink_segment(MD_CTX* ctx, OFF off, OFF end, OFF* p_end
             off++;
     }
 
-    /* Rollback falsely consumed delimiter. */
+    /* 마지막에 잘못 소비한 구분자를 주소에서 뺀다. */
     if(off != component_beg  &&  (seen_word_delim || seen_component_delim))
         off = (scan_backwards ? off+1 : off-1);
 
@@ -4455,13 +4372,15 @@ md_analyze_permissive_autolink_segment(MD_CTX* ctx, OFF off, OFF end, OFF* p_end
     return n_components;
 }
 
+/* 꺾쇠괄호 없는 자동 링크는 후보 기호에서 양쪽으로 범위를 넓혀 가며 본문과의 경계를
+ * 찾는다. */
 static void
 md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
 {
     MD_MARK* opener = &ctx->marks[mark_index];
-    MD_MARK* closer = &ctx->marks[mark_index + 1];  /* The dummy. */
-    OFF line_beg = closer->beg;     /* md_collect_mark() sets this for us */
-    OFF line_end = closer->end;     /* ditto */
+    MD_MARK* closer = &ctx->marks[mark_index + 1];  /* 닫는 마크로 예약한 칸 */
+    OFF line_beg = closer->beg;     /* 수집 단계에서 저장한 줄 시작 */
+    OFF line_end = closer->end;     /* 같은 줄의 끝 */
     OFF beg = opener->beg;
     OFF end = opener->end;
     MD_MARK* left_cursor = opener;
@@ -4470,14 +4389,14 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
 
     MD_ASSERT(closer->ch == 'D');
 
-    /* E-mail requires the user name (before '@', i.e. scanning backwards). */
+    /* '@'에서 왼쪽으로 거슬러 올라가 사용자 이름을 구한다. */
     if(opener->ch == '@') {
         MD_ASSERT(CH(opener->beg) == _T('@'));
         if(md_analyze_permissive_autolink_segment(ctx, beg, line_beg, &beg, true,
                 _T('\0'), NULL, _T(".-_+"), &left_cursor) < 1)
             return;
 
-        /* Swallow optional "mailto:" or "xmpp:" before it. */
+        /* 이름 앞에 'mailto:'나 'xmpp:'가 있으면 함께 포함한다. */
         if(beg >= 7  &&  md_ascii_eq(_T("mailto:"), STR(beg-7), 7))
             beg -= 7;
         else if(beg >= 5  &&  md_ascii_eq(_T("xmpp:"), STR(beg-5), 5))
@@ -4486,8 +4405,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
             opener->flags |= MD_MARK_AUTOLINK_MISSING_MAILTO;
     }
 
-    /* Verify there's line boundary, whitespace, allowed punctuation or
-     * resolved opener mark just before the suspected autolink. */
+    /* 주소 앞이 줄 시작, 공백, 허용된 문장 부호 또는 이미 확정된 여는 마크인지 확인한다. */
     if(beg > line_beg  &&  !ISUNICODEWHITESPACEBEFORE(beg)  &&  !ISANYOF(beg-1, _T("({["))) {
         MD_MARK* mark;
 
@@ -4496,15 +4414,14 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
             return;
     }
 
-    /* Scan for hostname segment. Hostname is mandatory. With an explicit scheme
-     * a single component is enough (e.g. "http://localhost"); WWW and e-mail
-     * autolinks require at least two components delimited with a dot. */
+    /* 스킴이 명시되면 'http://localhost'처럼 한 부분짜리 호스트도 된다. www와 이메일은
+     * 점으로 나뉜 부분이 적어도 두 개 필요하다. */
     if(md_analyze_permissive_autolink_segment(ctx, end, line_end, &end, false,
             _T('.'), NULL, _T("-_"), &right_cursor) < (opener->ch == ':' ? 1 : 2))
         return;
 
     if(opener->ch != '@') {
-        /* Scan for optional port number. */
+        /* 포트 번호가 있으면 이어서 읽는다. */
         if(end+1 < line_end  &&  CH(end) == _T(':')  &&  ISDIGIT(end+1)) {
             end += 2;
             while(end < line_end  &&  ISDIGIT(end))
@@ -4512,8 +4429,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
         }
     }
 
-    /* Abort the scan early if possible
-     * (https://github.com/mity/md4c/issues/464) */
+    /* 이미 검사했던 범위면 일찍 멈춘다. 이슈 #464 참고. */
     if(end < ctx->permissive_autolink_tail_horizon)
         return;
 
@@ -4529,8 +4445,8 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
         int n_close_braces = 0;
         MD_MARK* cursor;
 
-        /* Scan a continuous URL tail, stopping at whitespace or '<'.
-         * Keep the mark check so URLs cannot cross resolved Markdown syntax. */
+        /* 공백이나 '<'까지 URL의 나머지를 읽되 이미 확정된 마크다운 요소를 가로지르지
+         * 않는다. */
         while(off < line_end) {
             SZ char_size;
             int codepoint = md_decode_unicode(ctx->text, off, ctx->size, &char_size);
@@ -4547,10 +4463,8 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
                 MD_MARK* mark = md_scan_right_for_resolved_mark(ctx, right_cursor, off, &right_cursor);
 
                 if(mark != NULL) {
-                    /* An entity reference or a backslash escape is not a span
-                     * but just a few characters of the URL, the same way as
-                     * in a standard autolink. Any other resolved mark ends
-                     * the URL. */
+                    /* 엔티티와 이스케이프는 중첩 요소가 아니라 주소 안의 문자로
+                     * 취급한다. */
                     if(mark->ch == _T('&')  ||  (mark->ch == _T('\\')  &&  !ISNEWLINE(mark->beg+1))) {
                         off = mark->end;
                         continue;
@@ -4571,13 +4485,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
         }
         scan_end = off;
 
-        /* Exclude terminal punctuation and excess closing brackets from the
-         * URL as they more likely belong to the surrounding text. (Unmatched
-         * opening brackets within the URL are valid.)
-         *
-         * A trailing entity reference is excluded as a whole and so is
-         * a backslash escape of the terminal punctuation; we never split
-         * such marks. */
+        /* 문장 끝의 부호와 짝이 없는 닫는 괄호는 주소 바깥의 본문에 남긴다. */
         cursor = right_cursor;
         while(off > tail_beg) {
             MD_MARK* mark = md_scan_left_for_resolved_mark(ctx, cursor, off-1, &cursor);
@@ -4585,7 +4493,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
 
             if(mark != NULL) {
                 if(mark->ch == _T(';'))
-                    mark = &ctx->marks[mark->prev];     /* The '&' covers the whole entity. */
+                    mark = &ctx->marks[mark->prev];     /* '&' 마크가 엔티티 전체를 가리킨다. */
                 if(mark->ch == _T('&')  ||  is_terminal_punct)
                     off = mark->beg;
                 else
@@ -4609,9 +4517,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
         tail_trimmed = (end < scan_end);
     }
 
-    /* Verify there's line boundary, whitespace, allowed punctuation or
-     * resolved closer mark just after the suspected autolink. (Anything we
-     * have excluded from the URL tail above is a fine follower too.) */
+    /* 주소 바로 뒤도 줄 끝, 공백, 허용된 문장 부호 또는 확정된 닫는 마크여야 한다. */
     if(!tail_trimmed && end < line_end && !ISUNICODEWHITESPACE(end) &&
             !ISANYOF(end, _T(")}].!?,;")) &&
             !(opener->ch != '@' && ISANYOF(end, _T(":*_~'\"<")))) {
@@ -4624,7 +4530,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
         }
     }
 
-    /* Success, we are an autolink. */
+    /* 양쪽 경계가 확인됐으므로 자동 링크로 확정한다. */
     opener->beg = beg;
     opener->end = beg;
     closer->beg = end;
@@ -4635,6 +4541,7 @@ md_analyze_permissive_autolink(MD_CTX* ctx, int mark_index)
 
 #define MD_ANALYZE_NOSKIP_EMPH  0x01
 
+/* 이번 단계에 지정된 기호만 검사해 우선순위가 높은 구문의 판정을 유지한다. */
 static inline void
 md_analyze_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
                  int mark_beg, int mark_end, const CHAR* mark_chars, const CHAR* noskip_mark_chars)
@@ -4648,7 +4555,7 @@ md_analyze_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     while(i < mark_end) {
         MD_MARK* mark = &ctx->marks[i];
 
-        /* Skip resolved spans. */
+        /* 이미 짝이 맞은 구간은 통째로 건너뛴다. */
         if(mark->flags & MD_MARK_RESOLVED) {
             if((mark->flags & MD_MARK_OPENER)  &&
                (noskip_mark_chars == NULL || !(ISANYOF_(mark->ch, noskip_mark_chars))))
@@ -4661,19 +4568,19 @@ md_analyze_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
             continue;
         }
 
-        /* Skip marks we do not want to deal with. */
+        /* 이번 단계에서 다루지 않는 기호를 건너뛴다. */
         if(!ISANYOF_(mark->ch, mark_chars)) {
             i++;
             continue;
         }
 
-        /* The resolving in previous step could have expanded a mark. */
+        /* 앞서 범위가 늘어난 마크가 이 자리까지 덮을 수 있다. */
         if(mark->beg < last_end) {
             i++;
             continue;
         }
 
-        /* Analyze the mark. */
+        /* 기호에 맞는 분석 함수를 호출한다. */
         switch(mark->ch) {
             case '[':   MD_FALLTHROUGH();
             case '!':   MD_FALLTHROUGH();
@@ -4686,8 +4593,8 @@ md_analyze_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
             case ':':   MD_FALLTHROUGH();
             case '@':   md_analyze_permissive_autolink(ctx, i); break;
             case '|':
-                /* Only "||" is a spoiler mark. Pipe runs of other lengths
-                 * are collected for tables and wiki-links; never pair them. */
+                /* 스포일러는 세로줄이 정확히 두 개여야 한다. 표와 위키 링크 때문에 모은
+                 * 다른 길이의 묶음은 짝짓지 않는다. */
                 if(mark->end - mark->beg == 2)
                     md_analyze_generic(ctx, i);
                 break;
@@ -4708,20 +4615,20 @@ md_analyze_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     }
 }
 
-/* Analyze marks (build ctx->marks). */
+/* 한 블록에서 마크를 수집한 뒤 구문별 우선순위에 따라 해석한다. */
 static int
 md_analyze_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_mode)
 {
     int i;
     int ret;
 
-    /* Reset the previously collected stack of marks. */
+    /* 이전 블록의 마크 개수를 초기화하고 저장 공간은 재사용한다. */
     ctx->n_marks = 0;
 
-    /* Collect all marks. */
+    /* 원문에서 의미 있는 위치를 모은다. */
     MD_CHECK(md_collect_marks(ctx, lines, n_lines, table_mode));
 
-    /* (1) Bracket spans: links, wiki links, footnotes. */
+    /* 먼저 대괄호의 짝을 찾아 링크와 위키 링크, 각주를 판별한다. */
     md_analyze_marks(ctx, lines, n_lines, 0, ctx->n_marks, _T("[]!"), NULL);
     MD_CHECK(md_resolve_brackets(ctx, lines, n_lines));
     BRACKET_OPENERS.top = -1;
@@ -4729,7 +4636,7 @@ md_analyze_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table
     ctx->unresolved_link_tail = -1;
 
     if(table_mode) {
-        /* (2) Analyze table cell boundaries. */
+        /* 표에서는 링크나 코드 안의 세로줄을 제외한 뒤 셀을 나눈다. */
         MD_ASSERT(n_lines == 1);
         ctx->n_table_cell_boundaries = 0;
         for(i = 0; i < ctx->n_marks; i++) {
@@ -4739,13 +4646,15 @@ md_analyze_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table
         return ret;
     }
 
-    /* (3) Emphasis and strong emphasis; permissive autolinks. */
+    /* 나머지 본문에서 강조와 자동 링크 등을 찾는다. */
     md_analyze_link_contents(ctx, lines, n_lines, 0, ctx->n_marks);
 
 abort:
     return ret;
 }
 
+/* 주어진 텍스트 구간 안에서 허용한 인라인 문법만 적용한다. 링크 텍스트도 이 함수로 별도
+ * 분석한다. */
 static void
 md_analyze_link_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
                          int mark_beg, int mark_end)
@@ -4773,9 +4682,8 @@ md_analyze_link_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
     md_analyze_marks(ctx, lines, n_lines, mark_beg, mark_end, emph_mark_types, NULL);
 
     if(ctx->parser.flags & MD_FLAG_PERMISSIVEAUTOLINKS) {
-        /* These have to be processed last, as they may be greedy and expand
-         * from their original mark. Also their implementation must be careful
-         * not to cross any (previously) resolved marks when doing so. */
+        /* 자동 링크는 처음 발견한 기호에서 양쪽으로 늘어날 수 있다. 앞에서 확정한 구간을
+         * 침범하지 않도록 가장 나중에 처리한다. */
         CHAR autolink_mark_types[16];
         SZ n_autolink_mark_types = 0;
 
@@ -4793,6 +4701,7 @@ md_analyze_link_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
         ctx->opener_stacks[i].top = -1;
 }
 
+/* 마크에 저장한 주소와 제목을 속성으로 만들어 링크나 이미지의 시작·종료 콜백에 넘긴다. */
 static int
 md_enter_leave_span_a(MD_CTX* ctx, int enter, MD_SPANTYPE type,
                       const CHAR* dest, SZ dest_size, int is_autolink,
@@ -4803,8 +4712,8 @@ md_enter_leave_span_a(MD_CTX* ctx, int enter, MD_SPANTYPE type,
     MD_SPAN_A_DETAIL det;
     int ret = 0;
 
-    /* Note we here rely on fact that MD_SPAN_A_DETAIL and
-     * MD_SPAN_IMG_DETAIL are binary-compatible. */
+    /* MD_SPAN_A_DETAIL과 MD_SPAN_IMG_DETAIL의 공통 필드가 메모리에서 같은 위치에 있다는
+     * 전제다. */
     memset(&det, 0, sizeof(MD_SPAN_A_DETAIL));
     MD_CHECK(md_build_attribute(ctx, dest, dest_size,
                     (is_autolink ? MD_BUILD_ATTR_NO_ESCAPES : 0),
@@ -4822,6 +4731,7 @@ abort:
     return ret;
 }
 
+/* 위키 링크의 목적지를 콜백에서 사용할 속성으로 준비한다. */
 static int
 md_enter_leave_span_wikilink(MD_CTX* ctx, int enter, const CHAR* target, SZ target_size)
 {
@@ -4842,6 +4752,7 @@ abort:
     return ret;
 }
 
+/* 각주의 번호, 레이블과 이번 인용의 순번을 콜백에 전달한다. */
 static int
 md_enter_leave_span_footnote_ref(MD_CTX* ctx, unsigned int id,
                                  unsigned int ref_id, const CHAR* label, SZ label_size)
@@ -4865,7 +4776,7 @@ abort:
 }
 
 
-/* Render the output, accordingly to the analyzed ctx->marks. */
+/* 확정된 마크를 원문 순서대로 따라가며 본문과 인라인 요소의 경계를 콜백으로 알린다. */
 static int
 md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
 {
@@ -4878,10 +4789,8 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
     int enforce_hardbreak = 0;
     int ret = 0;
 
-    /* Find first resolved mark. Note there is always at least one resolved
-     * mark,  the dummy last one after the end of the latest line we actually
-     * never really reach. This saves us of a lot of special checks and cases
-     * in this function. */
+    /* 처음으로 확정된 마크를 찾는다. 실제 마크가 없어도 마지막 줄 뒤에 더미 하나가
+     * 보장된다. */
     mark = ctx->marks;
     while(!(mark->flags & MD_MARK_RESOLVED))
         mark++;
@@ -4889,28 +4798,28 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
     text_type = MD_TEXT_NORMAL;
 
     while(1) {
-        /* Process the text up to the next mark or end-of-line. */
+        /* 다음 마크와 줄 끝 중 먼저 만나는 곳까지 본문을 보낸다. */
         tmp = (line->end < mark->beg ? line->end : mark->beg);
         if(tmp > off) {
             MD_TEXT(text_type, STR(off), tmp - off);
             off = tmp;
         }
 
-        /* If reached the mark, process it and move to next one. */
+        /* 마크에 도달하면 기호에 맞는 처리를 하고 다음 마크로 진행한다. */
         if(off >= mark->beg) {
             switch(mark->ch) {
-                case '\\':      /* Backslash escape. */
+                case '\\':      /* 역슬래시 이스케이프 */
                     if(ISNEWLINE(mark->beg+1))
                         enforce_hardbreak = 1;
                     else
                         MD_TEXT(text_type, STR(mark->beg+1), 1);
                     break;
 
-                case ' ':       /* Non-trivial space. */
+                case ' ':       /* 한 칸으로 줄일 공백 */
                     MD_TEXT(text_type, _T(" "), 1);
                     break;
 
-                case '`':       /* Code span. */
+                case '`':       /* 인라인 코드 */
                     if(mark->flags & MD_MARK_OPENER) {
                         MD_ENTER_SPAN(MD_SPAN_CODE, NULL);
                         text_type = MD_TEXT_CODE;
@@ -4920,7 +4829,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                     }
                     break;
 
-                case '_':       /* Underline (or emphasis if we fall through). */
+                case '_':       /* 밑줄 옵션이 꺼져 있으면 아래의 강조 처리로 이어진다. */
                     if(ctx->parser.flags & MD_FLAG_UNDERLINE) {
                         if(mark->flags & MD_MARK_OPENER) {
                             while(off < mark->end) {
@@ -4937,7 +4846,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                     }
                     MD_FALLTHROUGH();
 
-                case '*':       /* Emphasis, strong emphasis. */
+                case '*':       /* 강조와 강한 강조 */
                     if(mark->flags & MD_MARK_OPENER) {
                         if((mark->end - off) % 2) {
                             MD_ENTER_SPAN(MD_SPAN_EM, NULL);
@@ -5017,7 +4926,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                     }
                     break;
 
-                case '[':       /* Footnote reference, link, wiki link, or image. */
+                case '[':       /* 각주 참조, 링크, 위키 링크 또는 이미지 */
                 case '!':
                 case ']':
                 {
@@ -5026,9 +4935,8 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                     const MD_MARK* dest_mark;
                     const MD_MARK* title_mark;
 
-                    /* Footnote reference: self-contained span, no text emitted.
-                     * Only the opener is ever processed here; the closer mark
-                     * is guaranteed to be skipped by the off-advance below. */
+                    /* 각주 참조는 내부에 텍스트가 없는 독립 요소다. 여는 마크에서 시작과
+                     * 끝을 모두 전달한다. */
                     if(opener->flags & MD_MARK_BRACKET_FOOTNOTEREF) {
                         MD_MARK* index_mark = (MD_MARK*) opener + 1;
                         MD_ASSERT(mark->ch != ']');
@@ -5037,9 +4945,8 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                                       (unsigned int) index_mark->beg,
                                       (unsigned int) index_mark->end,
                                       STR(opener->end), closer->beg - opener->end));
-                        /* Redirect the opener's end past the whole [^label]
-                         * so that the post-switch "off = mark->end" skips
-                         * the label text and the closing ]. */
+                        /* 여는 마크의 끝을 '[^이름]' 뒤까지 옮겨 아래에서 레이블과 닫는
+                         * 괄호를 한꺼번에 건너뛴다. */
                         mark->end = closer->end;
                         break;
                     }
@@ -5074,7 +4981,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                                 md_mark_get_ptr(ctx, (int)(title_mark - ctx->marks)),
 								title_mark->prev));
 
-                    /* link/image closer may span multiple lines. */
+                    /* 링크나 이미지의 닫는 부분은 여러 줄에 걸칠 수 있다. */
                     if(mark->ch == ']') {
                         while(mark->end > line->end)
                             line++;
@@ -5084,33 +4991,29 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                 }
 
                 case '<':
-                case '>':       /* Autolink or raw HTML. */
+                case '>':       /* 자동 링크 또는 HTML */
                     if(!(mark->flags & MD_MARK_AUTOLINK)) {
-                        /* Raw HTML. */
+                        /* 원문 HTML 구간이다. */
                         if(mark->flags & MD_MARK_OPENER)
                             text_type = MD_TEXT_HTML;
                         else
                             text_type = MD_TEXT_NORMAL;
                         break;
                     }
-                    /* Pass through, if auto-link. */
+                    /* 자동 링크라면 아래 공통 처리로 이어진다. */
                     MD_FALLTHROUGH();
 
-                case '@':       /* Permissive e-mail autolink. */
-                case ':':       /* Permissive URL autolink. */
-                case '.':       /* Permissive WWW autolink. */
+                case '@':       /* 이메일 자동 링크 */
+                case ':':       /* URL 자동 링크 */
+                case '.':       /* www 자동 링크 */
                 {
                     MD_MARK* opener = ((mark->flags & MD_MARK_OPENER) ? mark : &ctx->marks[mark->prev]);
                     MD_MARK* closer = &ctx->marks[opener->next];
                     const CHAR* dest = STR(opener->end);
                     SZ dest_size = closer->beg - opener->end;
 
-                    /* For permissive auto-links we do not know closer mark
-                     * position at the time of md_collect_marks(), therefore
-                     * it can be out-of-order in ctx->marks[].
-                     *
-                     * With this flag, we make sure that we output the closer
-                     * only if we processed the opener. */
+                    /* 꺾쇠괄호 없는 자동 링크의 끝은 마크를 수집한 뒤에 정해진다. 미리
+                     * 마련한 닫는 칸의 배열 순서가 실제 원문 위치와 다를 수 있다. */
                     if(mark->flags & MD_MARK_OPENER)
                         closer->flags |= MD_MARK_VALIDPERMISSIVEAUTOLINK;
 
@@ -5132,7 +5035,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                     break;
                 }
 
-                case '&':       /* Entity. */
+                case '&':       /* 엔티티 */
                     MD_TEXT(MD_TEXT_ENTITY, STR(mark->beg), mark->end - mark->beg);
                     break;
 
@@ -5146,40 +5049,34 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
 
             off = mark->end;
 
-            /* Move to next resolved mark. */
+            /* 아직 확정되지 않은 마크를 지나 다음 경계로 이동한다. */
             mark++;
             while(!(mark->flags & MD_MARK_RESOLVED)  ||  mark->beg < off)
                 mark++;
         }
 
-        /* If reached end of line, move to next one. */
+        /* 줄 끝이면 구문에 맞게 줄바꿈을 처리한 뒤 다음 줄로 넘어간다. */
         if(off >= line->end) {
-            /* If it is the last line, we are done. */
+            /* 마지막 줄이면 더 보낼 본문이 없다. */
             if(off >= end)
                 break;
 
             if(text_type == MD_TEXT_CODE || text_type == MD_TEXT_LATEXMATH) {
                 MD_ASSERT(ISANYOF2_(mark->ch, '`', '$')  &&  (mark->flags & MD_MARK_CLOSER));
 
-                /* Inside a code span, trailing line whitespace has to be
-                 * outputted. */
+                /* 인라인 코드 안에서는 줄 끝의 공백도 출력해야 한다. */
                 tmp = off;
                 while(off < ctx->size  &&  ISBLANK(off))
                     off++;
                 if(off > tmp)
                     MD_TEXT(text_type, STR(tmp), off-tmp);
 
-                /* and new lines are transformed into single spaces. Emit the
-                 * space when off rests on an interior newline still preceding
-                 * the closer. Testing off == line->end here instead drops the
-                 * space when the line ends in whitespace, because the loop
-                 * above advances off past line->end over the trailing blanks
-                 * (CommonMark code-span examples 335, 337, 640). */
+                /* 인라인 코드 내부의 줄바꿈은 공백 한 칸으로 바꾼다. 닫는 백틱 바로
+                 * 앞에서 이미 잘라 낸 줄바꿈은 다시 넣지 않는다. */
                 if(off < mark->beg  &&  ISNEWLINE(off))
                     MD_TEXT(text_type, _T(" "), 1);
             } else if(text_type == MD_TEXT_HTML) {
-                /* Inside raw HTML, we output the new line verbatim, including
-                 * any trailing spaces. */
+                /* HTML 안에서는 줄 끝 공백과 줄바꿈을 그대로 보낸다. */
                 tmp = off;
                 while(tmp < end  &&  ISBLANK(tmp))
                     tmp++;
@@ -5187,7 +5084,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                     MD_TEXT(MD_TEXT_HTML, STR(off), tmp - off);
                 MD_TEXT(MD_TEXT_HTML, _T("\n"), 1);
             } else {
-                /* Output soft or hard line break. */
+                /* 일반 줄바꿈과 강제 줄바꿈을 구분해 알린다. */
                 MD_TEXTTYPE break_type = MD_TEXT_SOFTBR;
 
                 if(text_type == MD_TEXT_NORMAL) {
@@ -5204,7 +5101,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
                 MD_TEXT(break_type, _T("\n"), 1);
             }
 
-            /* Move to the next line. */
+            /* 다음 줄의 본문으로 이동한다. */
             line++;
             off = MAX(off, line->beg);
 
@@ -5217,10 +5114,11 @@ abort:
 }
 
 
-/***************************
- ***  Processing Tables  ***
- ***************************/
+/******************************
+ *** 표의 열 정렬과 셀 처리 ***
+ ******************************/
 
+/* 구분 행의 하이픈 양옆에 콜론이 붙은 위치로 열별 정렬을 결정한다. */
 static void
 md_analyze_table_alignment(MD_CTX* ctx, OFF beg, OFF end, MD_ALIGN* align, int n_align)
 {
@@ -5228,7 +5126,7 @@ md_analyze_table_alignment(MD_CTX* ctx, OFF beg, OFF end, MD_ALIGN* align, int n
     OFF off = beg;
 
     while(n_align > 0) {
-        int index = 0;  /* index into align_map[] */
+        int index = 0;  /* align_map에 기록할 열 번호 */
 
         while(off < end  &&  CH(off) != _T('-'))
             off++;
@@ -5246,9 +5144,10 @@ md_analyze_table_alignment(MD_CTX* ctx, OFF beg, OFF end, MD_ALIGN* align, int n
 
 }
 
-/* Forward declaration. */
+/* 셀 안에서도 일반 블록의 인라인 처리 함수를 재사용한다. */
 static int md_process_normal_block_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines);
 
+/* 셀의 양 끝 공백을 정리하고 제목 셀 또는 본문 셀 안에서 인라인 요소를 처리한다. */
 static int
 md_process_table_cell(MD_CTX* ctx, MD_BLOCKTYPE cell_type, MD_ALIGN align, OFF beg, OFF end)
 {
@@ -5273,6 +5172,7 @@ abort:
     return ret;
 }
 
+/* 한 줄을 셀로 나누고 표의 열 수에 맞춰 왼쪽부터 콜백을 호출한다. */
 static int
 md_process_table_row(MD_CTX* ctx, MD_BLOCKTYPE cell_type, OFF beg, OFF end,
                      const MD_ALIGN* align, int col_count)
@@ -5286,12 +5186,11 @@ md_process_table_row(MD_CTX* ctx, MD_BLOCKTYPE cell_type, OFF beg, OFF end,
     line.beg = beg;
     line.end = end;
 
-    /* Break the line into table cells by identifying pipe characters who
-     * form the cell boundary. */
+    /* 세로줄 중 실제로 셀을 구분하는 경계만 찾는다. */
     MD_CHECK(md_analyze_inlines(ctx, &line, 1, true));
 
-    /* We have to remember the cell boundaries in local buffer because
-     * ctx->marks[] shall be reused during cell contents processing. */
+    /* 각 셀의 인라인을 분석할 때 ctx->marks를 덮어쓰므로 경계 위치를 먼저 별도 버퍼에
+     * 복사한다. */
     n = ctx->n_table_cell_boundaries + 2;
     cell_begs = (OFF*) malloc(n * sizeof(OFF));
     if(cell_begs == NULL) {
@@ -5301,7 +5200,7 @@ md_process_table_row(MD_CTX* ctx, MD_BLOCKTYPE cell_type, OFF beg, OFF end,
     }
     j = 0;
 
-    /* First cell of the row may or may not be started with '|'. */
+    /* 행 맨 앞의 세로줄은 생략할 수 있다. */
     if(ctx->table_cell_boundaries_head < 0  ||
        ctx->marks[ctx->table_cell_boundaries_head].beg > beg)
         cell_begs[j++] = beg;
@@ -5313,12 +5212,11 @@ md_process_table_row(MD_CTX* ctx, MD_BLOCKTYPE cell_type, OFF beg, OFF end,
     if(mark == NULL || mark->end < end)
         cell_begs[j++] = end+1;
 
-    /* Process cells. */
+    /* 정해진 열 수만큼 셀을 처리한다. */
     MD_ENTER_BLOCK(MD_BLOCK_TR, NULL);
     for(i = 0; i < j-1 && i < col_count; i++)
         MD_CHECK(md_process_table_cell(ctx, cell_type, align[i], cell_begs[i], cell_begs[i+1]-1));
-    /* Make sure we report enough table cells even if the current table contains
-     * too few of them. */
+    /* 열이 모자란 행은 빈 셀을 추가해 다른 행과 너비를 맞춘다. */
     while(i < col_count)
         MD_CHECK(md_process_table_cell(ctx, cell_type, align[i++], 0, 0));
     MD_LEAVE_BLOCK(MD_BLOCK_TR, NULL);
@@ -5332,6 +5230,7 @@ abort:
     return ret;
 }
 
+/* 표의 첫 줄은 머리글, 둘째 줄은 정렬 정보로 사용하고 이후의 행을 본문으로 보낸다. */
 static int
 md_process_table_block_contents(MD_CTX* ctx, int col_count, const MD_LINE* lines, MD_SIZE n_lines)
 {
@@ -5339,8 +5238,7 @@ md_process_table_block_contents(MD_CTX* ctx, int col_count, const MD_LINE* lines
     MD_SIZE line_index;
     int ret = 0;
 
-    /* At least two lines have to be present: The column headers and the line
-     * with the underlines. */
+    /* 머리글과 그 밑줄이 있어야 하므로 최소 두 줄이 필요하다. */
     MD_ASSERT(n_lines >= 2);
 
     align = malloc(col_count * sizeof(MD_ALIGN));
@@ -5372,9 +5270,9 @@ abort:
 }
 
 
-/**************************
- ***  Processing Block  ***
- **************************/
+/***************************************
+ *** 저장한 블록을 순서대로 처리하기 ***
+ ***************************************/
 
 #define MD_BLOCK_CONTAINER_OPENER   0x01
 #define MD_BLOCK_CONTAINER_CLOSER   0x02
@@ -5386,21 +5284,18 @@ struct MD_BLOCK_tag {
     MD_BLOCKTYPE type  :  8;
     unsigned flags     :  8;
 
-    /* MD_BLOCK_H:      Header level (1 - 6)
-     * MD_BLOCK_CODE:   Non-zero if fenced, zero if indented.
-     * MD_BLOCK_LI:     Task mark character (0 if not task list item, 'x', 'X' or ' ').
-     * MD_BLOCK_TABLE:  Column count (as determined by the table underline).
-     * MD_BLOCK_ADMONITION: Admonition type.
-     */
+    /* data의 의미는 블록 종류에 따라 달라진다.
+     * 제목은 수준(1~6), 코드는 울타리 유무, 목록 항목은 할 일 표시 문자(없으면 0)를
+     * 담는다. 표는 열 수, 알림 블록은 알림 종류를 담는다. */
     unsigned data      : 16;
 
-    /* Leaf blocks:     Count of lines (MD_LINE or MD_VERBATIMLINE) on the block.
-     * MD_BLOCK_LI:     Task mark offset in the input doc.
-     * MD_BLOCK_OL:     Start item number.
-     */
+    /* 말단 블록은 뒤따르는 줄의 개수를 담는다. 목록 항목은 할 일 표시의 원문 위치, 순서
+     * 있는 목록은 시작 번호로 이 필드를 재사용한다. */
     MD_SIZE n_lines;
 };
 
+/* 줄을 읽는 동안 열려 있는 컨테이너 하나의 상태다. 목록은 기호의 들여쓰기와 본문이
+ * 시작되는 들여쓰기를 따로 기억한다. */
 struct MD_CONTAINER_tag {
     CHAR ch;
     unsigned is_loose           : 1;
@@ -5411,12 +5306,13 @@ struct MD_CONTAINER_tag {
     unsigned mark_indent;
     unsigned contents_indent;
     OFF block_byte_off;
-    int li_block_byte_end;     /* Byte after the current MD_BLOCK_LI opener. */
+    int li_block_byte_end;     /* 현재 목록 항목의 시작 레코드 바로 다음 바이트 */
     unsigned li_has_content    : 1;
     OFF task_mark_off;
 };
 
 
+/* 일반 본문은 마크를 분석한 뒤 그 결과를 따라 인라인 콜백을 호출한다. */
 static int
 md_process_normal_block_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
 {
@@ -5427,7 +5323,7 @@ md_process_normal_block_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_li
     MD_CHECK(md_process_inlines(ctx, lines, n_lines));
 
 abort:
-    /* Free any temporary memory blocks stored within some dummy marks. */
+    /* 더미 마크에 보관했던 임시 메모리를 모두 해제한다. */
     for(i = ctx->ptr_stack.top; i >= 0; i = ctx->marks[i].next)
         free(md_mark_get_ptr(ctx, i));
     ctx->ptr_stack.top = -1;
@@ -5435,6 +5331,7 @@ abort:
     return ret;
 }
 
+/* 코드와 HTML은 인라인 분석을 생략하고 각 줄의 들여쓰기와 본문을 재현한다. */
 static int
 md_process_verbatim_block_contents(MD_CTX* ctx, MD_TEXTTYPE text_type, const MD_VERBATIMLINE* lines, MD_SIZE n_lines)
 {
@@ -5450,7 +5347,7 @@ md_process_verbatim_block_contents(MD_CTX* ctx, MD_TEXTTYPE text_type, const MD_
 
         MD_ASSERT(indent >= 0);
 
-        /* Output code indentation. */
+        /* 원문에서 따로 떼어 둔 들여쓰기 칸을 출력한다. */
         while(indent > (int) indent_chunk_size) {
             MD_TEXT(text_type, indent_chunk_str, indent_chunk_size);
             indent -= indent_chunk_size;
@@ -5458,10 +5355,10 @@ md_process_verbatim_block_contents(MD_CTX* ctx, MD_TEXTTYPE text_type, const MD_
         if(indent > 0)
             MD_TEXT(text_type, indent_chunk_str, indent);
 
-        /* Output the code line itself. */
+        /* 줄의 본문을 이어서 출력한다. */
         MD_TEXT_INSECURE(text_type, STR(line->beg), line->end - line->beg);
 
-        /* Enforce end-of-line. */
+        /* 줄마다 끝에 줄바꿈을 하나 보낸다. */
         MD_TEXT(text_type, _T("\n"), 1);
     }
 
@@ -5469,6 +5366,7 @@ abort:
     return ret;
 }
 
+/* 원문을 보존한 줄이 공백만으로 이루어졌는지 확인한다. */
 static int
 md_is_verbatim_line_blank(MD_CTX* ctx, const MD_VERBATIMLINE* line)
 {
@@ -5479,16 +5377,17 @@ md_is_verbatim_line_blank(MD_CTX* ctx, const MD_VERBATIMLINE* line)
     return (off == line->end);
 }
 
+/* 울타리 코드와 들여쓰기 코드에서 실제로 출력할 줄 범위를 고른다. */
 static int
 md_process_code_block_contents(MD_CTX* ctx, int is_fenced, const MD_VERBATIMLINE* lines, MD_SIZE n_lines)
 {
     if(is_fenced) {
-        /* Skip the first line in case of fenced code: It is the fence.
-         * (Only the starting fence is present due to logic in md_analyze_line().) */
+        /* 여는 울타리는 본문에서 뺀다. 닫는 울타리는 md_analyze_line()에서 이미
+         * 제외했다. */
         lines++;
         n_lines--;
     } else {
-        /* Ignore blank lines at start/end of indented code block. */
+        /* 들여쓰기 코드의 앞뒤에 붙은 빈 줄만 제거한다. */
         while(n_lines > 0  &&  md_is_verbatim_line_blank(ctx, &lines[0])) {
             lines++;
             n_lines--;
@@ -5504,6 +5403,7 @@ md_process_code_block_contents(MD_CTX* ctx, int is_fenced, const MD_VERBATIMLINE
     return md_process_verbatim_block_contents(ctx, MD_TEXT_CODE, lines, n_lines);
 }
 
+/* 여는 울타리 뒤의 설명 전체와 그중 언어 이름에 해당하는 첫 단어를 나눠 둔다. */
 static int
 md_setup_fenced_code_detail(MD_CTX* ctx, const MD_BLOCK* block, MD_BLOCK_CODE_DETAIL* det,
                             MD_ATTRIBUTE_BUILD* info_build, MD_ATTRIBUTE_BUILD* lang_build)
@@ -5515,21 +5415,21 @@ md_setup_fenced_code_detail(MD_CTX* ctx, const MD_BLOCK* block, MD_BLOCK_CODE_DE
     CHAR fence_ch = CH(fence_line->beg);
     int ret = 0;
 
-    /* Skip the fence itself. */
+    /* 여는 울타리를 건너뛴다. */
     while(beg < ctx->size  &&  CH(beg) == fence_ch)
         beg++;
-    /* Trim initial spaces. */
+    /* 설명 앞의 공백을 뺀다. */
     while(beg < ctx->size  &&  CH(beg) == _T(' '))
         beg++;
 
-    /* Trim trailing spaces. */
+    /* 설명 뒤의 공백도 뺀다. */
     while(end > beg  &&  CH(end-1) == _T(' '))
         end--;
 
-    /* Build info string attribute. */
+    /* 설명 전체를 info로 전달한다. */
     MD_CHECK(md_build_attribute(ctx, STR(beg), end - beg, 0, &det->info, info_build));
 
-    /* Build info string attribute. */
+    /* 첫 공백 전까지를 언어 이름 lang으로 따로 전달한다. */
     lang_end = beg;
     while(lang_end < end  &&  !ISWHITESPACE(lang_end))
         lang_end++;
@@ -5541,6 +5441,8 @@ abort:
     return ret;
 }
 
+/* 자식 블록이 없는 블록을 처리한다. 종류별 상세 정보를 준비하고 시작과 종료 콜백
+ * 사이에서 본문을 전달한다. */
 static int
 md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
 {
@@ -5556,9 +5458,8 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
     int clean_fence_code_detail = false;
     int ret = 0;
 
-    /* For large tables check the table density: If it's too low, lets suppress
-     * its interpretation as a table, as a safety measure against quadratic
-     * output size explosion. See https://github.com/mity/md4c/issues/345 */
+    /* 큰 표에서 비어 있는 칸을 모두 만들면 짧은 입력으로도 출력량이 급격히 늘 수 있다.
+     * 내용이 지나치게 적은 표는 일반 텍스트로 처리한다. */
     if(block->type == MD_BLOCK_TABLE) {
         unsigned n_cols = block->data;
         unsigned n_rows = block->n_lines;
@@ -5572,8 +5473,7 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
                 table_input_size += lines[i].end - lines[i].beg;
 
             if(table_input_size / n_cols < n_rows / 4) {
-                /* Number of characters encoding the table in the input is
-                 * lower then 25% of all cells to be generated? */
+                /* 원문의 문자 수가 생성할 셀 개수의 4분의 1보다 적은지 검사한다. */
                 MD_LOG("Suppressing too sparse table "
                        "(see https://github.com/mity/md4c/issues/345)");
                 block->type = MD_BLOCK_P;
@@ -5594,7 +5494,7 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
             break;
 
         case MD_BLOCK_CODE:
-            /* For fenced code block, we may need to set the info string. */
+            /* 울타리가 있는 코드라면 설명 문자열을 준비한다. */
             if(block->data != 0) {
                 memset(&det.code, 0, sizeof(MD_BLOCK_CODE_DETAIL));
                 clean_fence_code_detail = true;
@@ -5613,18 +5513,18 @@ md_process_leaf_block(MD_CTX* ctx, MD_BLOCK* block)
             break;
 
         default:
-            /* Noop. */
+            /* 별도로 준비할 속성이 없다. */
             break;
     }
 
     if(!is_in_tight_list  ||  block->type != MD_BLOCK_P)
         MD_ENTER_BLOCK(block->type, (void*) &det);
 
-    /* Process the block contents accordingly to is type. */
+    /* 블록 종류에 따라 본문 처리 방법을 고른다. */
     switch(block->type) {
         case MD_BLOCK_HR:
         case MD_BLOCK_BLANK:
-            /* noop (no contents) */
+            /* 본문이 없는 블록이다. */
             break;
 
         case MD_BLOCK_CODE:
@@ -5661,6 +5561,8 @@ abort:
 
 static const MD_CHAR* MD_ADMONITION_TAGS[] = { _T("note"), _T("tip"), _T("important"), _T("warning"), _T("caution") };
 
+/* 블록과 줄 정보를 저장한 바이트 배열을 앞에서부터 읽어 문서의 중첩 순서대로 콜백을
+ * 호출한다. */
 static int
 md_process_all_blocks(MD_CTX* ctx)
 {
@@ -5669,10 +5571,8 @@ md_process_all_blocks(MD_CTX* ctx)
     int byte_off = 0;
     int ret = 0;
 
-    /* ctx->containers now is not needed for detection of lists and list items
-     * so we reuse it for tracking what lists are loose or tight. We rely
-     * on the fact the vector is large enough to hold the deepest nesting
-     * level of lists. */
+    /* 목록 판별에 썼던 컨테이너 배열로 이제 각 목록이 느슨한지 추적한다. 앞 단계에서
+     * 가장 깊은 중첩까지 담았으므로 공간이 충분하다. */
     ctx->n_containers = 0;
 
     while(byte_off < ctx->n_block_bytes) {
@@ -5713,7 +5613,7 @@ md_process_all_blocks(MD_CTX* ctx)
                 break;
 
             default:
-                /* noop */
+                /* 추가로 처리할 정보가 없다. */
                 break;
         }
 
@@ -5733,9 +5633,7 @@ md_process_all_blocks(MD_CTX* ctx)
                     ctx->containers[ctx->n_containers].is_loose = (block->flags & MD_BLOCK_LOOSE_LIST) ? true : false;
                     ctx->n_containers++;
                 } else if(block->type == MD_BLOCK_QUOTE  ||  block->type == MD_BLOCK_ADMONITION) {
-                    /* This causes that any text in a block quote, even if
-                     * nested inside a tight list item, is wrapped with
-                     * <p>...</p>. */
+                    /* 촘촘한 목록 안이더라도 인용문 내부의 문단에는 <p>가 붙도록 한다. */
                     ctx->containers[ctx->n_containers].is_loose = true;
                     ctx->n_containers++;
                 }
@@ -5759,10 +5657,11 @@ abort:
 }
 
 
-/************************************
- ***  Grouping Lines into Blocks  ***
- ************************************/
+/*******************************
+ *** 줄을 모아 블록 구성하기 ***
+ *******************************/
 
+/* 블록 또는 줄 레코드를 바이트 배열 끝에 덧붙일 공간을 확보한다. */
 static void*
 md_push_block_bytes(MD_CTX* ctx, int n_bytes)
 {
@@ -5780,7 +5679,7 @@ md_push_block_bytes(MD_CTX* ctx, int n_bytes)
             return NULL;
         }
 
-        /* Fix the ->current_block after the reallocation. */
+        /* 재할당으로 배열 주소가 바뀌면 저장해 둔 상대 위치로 current_block을 복구한다. */
         if(ctx->current_block != NULL) {
             OFF off_current_block = (OFF) ((char*) ctx->current_block - (char*) ctx->block_bytes);
             ctx->current_block = (MD_BLOCK*) ((char*) new_block_bytes + off_current_block);
@@ -5794,6 +5693,7 @@ md_push_block_bytes(MD_CTX* ctx, int n_bytes)
     return ptr;
 }
 
+/* 첫 줄의 유형과 부가 정보를 바탕으로 새 말단 블록의 헤더를 기록한다. */
 static int
 md_start_new_block(MD_CTX* ctx, const MD_LINE_ANALYSIS* line)
 {
@@ -5844,15 +5744,11 @@ md_start_new_block(MD_CTX* ctx, const MD_LINE_ANALYSIS* line)
     return 0;
 }
 
-/* Forward declarations */
+/* 정의를 떼어 낸 뒤 남은 줄을 다시 판정할 때 쓸 함수다. */
 static int md_is_hr_line(MD_CTX* ctx, OFF beg, OFF* p_end, OFF* p_killer);
 
-/* Eat from start of current (textual) block any reference definitions and/or
- * footnote definitions, and remember them.
- *
- * (Such definitions can only be at start of it as they cannot break a
- * paragraph.)
- */
+/* 텍스트 블록 맨 앞에서 연속된 참조 링크와 각주 정의를 꺼내 별도로 저장한다. 이 줄들은
+ * 본문으로 출력하지 않는다. */
 static int
 md_consume_link_reference_definitions(MD_CTX* ctx)
 {
@@ -5865,9 +5761,8 @@ md_consume_link_reference_definitions(MD_CTX* ctx)
     while(n < n_lines) {
         int n_consumed = 0;
 
-        /* When footnotes are enabled, try footnote definition first for lines
-         * starting with [^, so they are not accidentally consumed as link ref
-         * definitions (which would also match [^label]: url). */
+        /* 각주 옵션이 켜졌다면 '[^'를 일반 링크 정의가 먼저 가져가지 않게 각주부터
+         * 검사한다. */
         if((ctx->parser.flags & MD_FLAG_FOOTNOTES)  &&
            lines[n].beg + 1 < ctx->size  &&
            CH(lines[n].beg) == _T('[')  &&  CH(lines[n].beg + 1) == _T('^'))
@@ -5889,24 +5784,24 @@ md_consume_link_reference_definitions(MD_CTX* ctx)
         n += n_consumed;
     }
 
-    /* If no link ref. def. was detected, leave the block intact. */
+    /* 정의가 하나도 없으면 블록을 그대로 둔다. */
     if(n == 0)
         return 0;
 
-    /* We may need to turn the first line after the link ref. def(s) into HR.
-     * (https://github.com/mity/md4c/issues/414) */
+    /* 정의를 빼고 나면 첫 줄의 '---'가 제목 밑줄이 아닌 가로 구분선일 수 있다. 이슈 #414
+     * 참고. */
     if(n < n_lines  &&  md_is_hr_line(ctx, lines[n].beg, &ignored, &ignored)) {
         inject_hr = true;
-        n++;    /* Remove one more line below. */
+        n++;    /* 아래에서 이 줄도 제거한다. */
     }
 
     if(n == n_lines) {
-        /* Undo the whole block. */
+        /* 남은 본문이 없으므로 블록 전체를 되돌린다. */
         ctx->n_block_bytes -= n_lines * sizeof(MD_LINE);
         ctx->n_block_bytes -= sizeof(MD_BLOCK);
         ctx->current_block = NULL;
     } else {
-        /* Remove some initial lines from the block. */
+        /* 앞에서 소비한 줄만 제거하고 남은 줄을 앞으로 옮긴다. */
         memmove(lines, lines + n, (n_lines - n) * sizeof(MD_LINE));
         ctx->current_block->n_lines -= n;
         ctx->n_block_bytes -= n * sizeof(MD_LINE);
@@ -5933,6 +5828,7 @@ md_consume_link_reference_definitions(MD_CTX* ctx)
     return 0;
 }
 
+/* 현재 블록을 마감하면서 여러 줄을 함께 봐야 판별할 수 있는 참조 정의와 제목을 확정한다. */
 static int
 md_end_current_block(MD_CTX* ctx)
 {
@@ -5941,9 +5837,7 @@ md_end_current_block(MD_CTX* ctx)
     if(ctx->current_block == NULL)
         return ret;
 
-    /* Check whether there is a reference definition. (We do this here instead
-     * of in md_analyze_line() because reference definition can take multiple
-     * lines.) */
+    /* 참조 정의는 여러 줄에 걸칠 수 있어 한 줄씩 분석하는 단계에서는 확정할 수 없다. */
     if(ctx->current_block->type == MD_BLOCK_P  ||
        (ctx->current_block->type == MD_BLOCK_H  &&  (ctx->current_block->flags & MD_BLOCK_SETEXT_HEADER)))
     {
@@ -5959,24 +5853,24 @@ md_end_current_block(MD_CTX* ctx)
         MD_SIZE n_lines = ctx->current_block->n_lines;
 
         if(n_lines > 1) {
-            /* Get rid of the underline. */
+            /* 제목의 밑줄 자체는 본문에 넣지 않는다. */
             ctx->current_block->n_lines--;
             ctx->n_block_bytes -= sizeof(MD_LINE);
         } else {
-            /* Only the underline has left after eating the ref. defs.
-             * Keep the line as beginning of a new ordinary paragraph. */
+            /* 정의를 빼고 밑줄만 남았다면 일반 문단을 시작하는 줄로 보존한다. */
             ctx->current_block->type = MD_BLOCK_P;
             return 0;
         }
     }
 
-    /* Mark we are not building any block anymore. */
+    /* 이제 작성 중인 블록은 없다. */
     ctx->current_block = NULL;
 
 abort:
     return ret;
 }
 
+/* 일반 줄은 본문 범위만, 코드와 HTML은 복원할 들여쓰기까지 블록 뒤에 추가한다. */
 static int
 md_add_line_into_current_block(MD_CTX* ctx, const MD_LINE_ANALYSIS* analysis)
 {
@@ -6007,7 +5901,7 @@ md_add_line_into_current_block(MD_CTX* ctx, const MD_LINE_ANALYSIS* analysis)
     return 0;
 }
 
-/* Part of the MD_FLAG_PRESERVEBLANKLINES implementation. */
+/* 빈 줄 보존 옵션이 켜졌다면 그동안 모은 빈 줄 수를 별도의 블록으로 기록한다. */
 static int
 md_flush_blank_lines(MD_CTX* ctx)
 {
@@ -6029,6 +5923,7 @@ md_flush_blank_lines(MD_CTX* ctx)
     return 0;
 }
 
+/* 컨테이너에 들어가거나 나오는 위치에 해당 블록 레코드를 남긴다. */
 static int
 md_push_container_bytes(MD_CTX* ctx, MD_BLOCKTYPE type, unsigned start,
                         unsigned data, unsigned flags)
@@ -6054,10 +5949,12 @@ abort:
 
 
 
-/***********************
- ***  Line Analysis  ***
- ***********************/
+/**********************************
+ *** 줄의 유형과 블록 경계 판정 ***
+ **********************************/
 
+/* 같은 기호가 세 개 이상 이어지는 가로 구분선인지 검사한다. 기호 사이에는 공백이 올 수
+ * 있다. */
 static int
 md_is_hr_line(MD_CTX* ctx, OFF beg, OFF* p_end, OFF* p_killer)
 {
@@ -6078,7 +5975,7 @@ md_is_hr_line(MD_CTX* ctx, OFF beg, OFF* p_end, OFF* p_killer)
         return false;
     }
 
-    /* Nothing else can be present on the line. */
+    /* 구분 기호와 공백 외의 글자가 있으면 구분선이 아니다. */
     if(off < ctx->size  &&  !ISNEWLINE(off)) {
         *p_killer = off;
         return false;
@@ -6088,6 +5985,7 @@ md_is_hr_line(MD_CTX* ctx, OFF beg, OFF* p_end, OFF* p_killer)
     return true;
 }
 
+/* 줄 앞의 '#' 개수와 뒤따르는 공백을 검사해 ATX 제목의 수준을 구한다. */
 static int
 md_is_atxheader_line(MD_CTX* ctx, OFF beg, OFF* p_beg, OFF* p_end, unsigned* p_level)
 {
@@ -6113,6 +6011,7 @@ md_is_atxheader_line(MD_CTX* ctx, OFF beg, OFF* p_beg, OFF* p_end, unsigned* p_l
     return true;
 }
 
+/* '=' 또는 '-'로 이루어진 줄이 앞 문단을 Setext 형식의 제목으로 바꾸는지 확인한다. */
 static int
 md_is_setext_underline(MD_CTX* ctx, OFF beg, OFF* p_end, unsigned* p_level)
 {
@@ -6121,11 +6020,11 @@ md_is_setext_underline(MD_CTX* ctx, OFF beg, OFF* p_end, unsigned* p_level)
     while(off < ctx->size  &&  CH(off) == CH(beg))
         off++;
 
-    /* Optionally, space(s) or tabs can follow. */
+    /* 뒤에는 공백이나 탭이 올 수 있다. */
     while(off < ctx->size  &&  ISBLANK(off))
         off++;
 
-    /* But nothing more is allowed on the line. */
+    /* 그 밖의 문자가 남으면 밑줄이 아니다. */
     if(off < ctx->size  &&  !ISNEWLINE(off))
         return false;
 
@@ -6134,6 +6033,7 @@ md_is_setext_underline(MD_CTX* ctx, OFF beg, OFF* p_end, unsigned* p_level)
     return true;
 }
 
+/* 표 머리글 아래의 구분 행을 확인하면서 열 수를 센다. */
 static int
 md_is_table_underline(MD_CTX* ctx, OFF beg, OFF* p_end, unsigned* p_col_count)
 {
@@ -6151,7 +6051,7 @@ md_is_table_underline(MD_CTX* ctx, OFF beg, OFF* p_end, unsigned* p_col_count)
     while(1) {
         int delimited = false;
 
-        /* Cell underline ("-----", ":----", "----:" or ":----:") */
+        /* 하이픈 양쪽에 선택적으로 콜론이 오는 한 열의 정렬 표시를 읽는다. */
         if(off < ctx->size  &&  CH(off) == _T(':'))
             off++;
         if(off >= ctx->size  ||  CH(off) != _T('-'))
@@ -6163,7 +6063,7 @@ md_is_table_underline(MD_CTX* ctx, OFF beg, OFF* p_end, unsigned* p_col_count)
 
         col_count++;
 
-        /* Pipe delimiter (optional at the end of line). */
+        /* 열 사이에 세로줄이 필요하다. 줄 끝에서는 생략할 수 있다. */
         while(off < ctx->size  &&  ISWHITESPACE(off))
             off++;
         if(off < ctx->size  &&  CH(off) == _T('|')) {
@@ -6174,7 +6074,7 @@ md_is_table_underline(MD_CTX* ctx, OFF beg, OFF* p_end, unsigned* p_col_count)
                 off++;
         }
 
-        /* Success, if we reach end of line. */
+        /* 구분 행 전체가 규칙에 맞아야 표로 인정한다. */
         if(off >= ctx->size  ||  ISNEWLINE(off))
             break;
 
@@ -6190,6 +6090,7 @@ md_is_table_underline(MD_CTX* ctx, OFF beg, OFF* p_end, unsigned* p_col_count)
     return true;
 }
 
+/* 코드 블록을 여는 기호의 종류와 길이, 뒤의 설명 문자열을 검사한다. */
 static int
 md_is_opening_code_fence(MD_CTX* ctx, OFF beg, OFF* p_end)
 {
@@ -6198,19 +6099,19 @@ md_is_opening_code_fence(MD_CTX* ctx, OFF beg, OFF* p_end)
     while(off < ctx->size && CH(off) == CH(beg))
         off++;
 
-    /* Fence must have at least three characters. */
+    /* 같은 기호가 세 개 이상 있어야 한다. */
     if(off - beg < 3)
         return false;
 
     ctx->code_fence_length = off - beg;
 
-    /* Optionally, space(s) can follow. */
+    /* 울타리 뒤의 공백을 건너뛴다. */
     while(off < ctx->size  &&  CH(off) == _T(' '))
         off++;
 
-    /* Optionally, an info string can follow. */
+    /* 울타리 뒤에는 설명이 올 수 있다. */
     while(off < ctx->size  &&  !ISNEWLINE(off)) {
-        /* Backtick-based fence must not contain '`' in the info string. */
+        /* 백틱으로 연 울타리의 설명에는 백틱을 허용하지 않는다. */
         if(CH(beg) == _T('`')  &&  CH(off) == _T('`'))
             return false;
         off++;
@@ -6220,39 +6121,37 @@ md_is_opening_code_fence(MD_CTX* ctx, OFF beg, OFF* p_end)
     return true;
 }
 
+/* 현재 울타리 코드 블록을 닫는 줄인지 확인한다. */
 static int
 md_is_closing_code_fence(MD_CTX* ctx, CHAR ch, OFF beg, OFF* p_end)
 {
     OFF off = beg;
     int ret = false;
 
-    /* Closing fence must have at least the same length and use same char as
-     * opening one. */
+    /* 여는 쪽과 같은 기호를 적어도 같은 개수만큼 써야 한다. */
     while(off < ctx->size  &&  CH(off) == ch)
         off++;
     if(off - beg < ctx->code_fence_length)
         goto out;
 
-    /* Optionally, space(s) can follow */
+    /* 닫는 울타리 뒤의 공백은 허용한다. */
     while(off < ctx->size  &&  ISANYOF2(off, _T(' '), _T('\t')))
         off++;
 
-    /* But nothing more is allowed on the line. */
+    /* 공백 외에 다른 내용이 있으면 코드 본문으로 남긴다. */
     if(off < ctx->size  &&  !ISNEWLINE(off))
         goto out;
 
     ret = true;
 
 out:
-    /* Note we set *p_end even on failure: If we are not closing fence, caller
-     * would eat the line anyway without any parsing. */
+    /* 닫는 줄이 아니어도 호출자가 줄 전체를 코드 본문으로 소비하므로 p_end를 채운다. */
     *p_end = off;
     return ret;
 }
 
 
-/* Helper data for md_is_html_block_start_condition() and
- * md_is_html_block_end_condition() */
+/* HTML 블록의 시작과 끝을 검사할 때 공통으로 사용하는 태그 이름과 길이 */
 typedef struct TAG_tag TAG;
 struct TAG_tag {
     const CHAR* name;
@@ -6291,14 +6190,11 @@ static const TAG xx[] = { Xend };
 #undef X
 #undef Xend
 
-/* Returns type of the raw HTML block, or false if it is not HTML block.
- * (Refer to CommonMark specification for details about the types.)
- */
+/* CommonMark의 일곱 가지 HTML 블록 중 해당 유형을 반환한다. 일치하지 않으면 false다. */
 static int
 md_is_html_block_start_condition(MD_CTX* ctx, OFF beg)
 {
-    /* Type 6 is started by a long list of allowed tags. We use two-level
-     * tree to speed-up the search. */
+    /* 유형 6을 여는 태그가 많아 두 단계로 후보를 좁힌다. */
     static const TAG* map6[26] = {
         a6, b6, c6, d6, xx, f6, xx, h6, i6, xx, xx, l6, m6,
         n6, o6, p6, xx, xx, s6, t6, u6, xx, xx, xx, xx, xx
@@ -6306,42 +6202,42 @@ md_is_html_block_start_condition(MD_CTX* ctx, OFF beg)
     OFF off = beg + 1;
     int i;
 
-    /* Check for type 1: <script, <pre, or <style */
+    /* 유형 1은 script, pre, style 등 별도의 종료 태그를 찾는 블록이다. */
     for(i = 0; t1[i].name != NULL; i++) {
         if(off + t1[i].len <= ctx->size) {
             if(md_ascii_case_eq(STR(off), t1[i].name, t1[i].len)) {
                 OFF tmp = off + t1[i].len;
                 if(tmp >= ctx->size || ISBLANK(tmp) || ISNEWLINE(tmp) || CH(tmp) == _T('>'))
                     return 1;
-                /* A self-closing type 1 name is excluded from type 7 as well. */
+                /* 스스로 닫히는 유형 1 태그를 유형 7로도 다시 분류하지 않는다. */
                 if(tmp+1 < ctx->size && CH(tmp) == _T('/') && CH(tmp+1) == _T('>'))
                     return false;
             }
         }
     }
 
-    /* Check for type 2: <!-- */
+    /* 유형 2는 '<!--'로 시작하는 주석이다. */
     if(off + 3 < ctx->size  &&  CH(off) == _T('!')  &&  CH(off+1) == _T('-')  &&  CH(off+2) == _T('-'))
         return 2;
 
-    /* Check for type 3: <? */
+    /* 유형 3은 '<?'로 시작하는 처리 명령이다. */
     if(off < ctx->size  &&  CH(off) == _T('?'))
         return 3;
 
-    /* Check for type 4 or 5: <! */
+    /* 유형 4와 5는 '<!'를 공유한다. */
     if(off < ctx->size  &&  CH(off) == _T('!')) {
-        /* Check for type 4: <! followed by an ASCII letter. */
+        /* 유형 4는 '<!' 뒤에 ASCII 영문자가 오는 선언이다. */
         if(off + 1 < ctx->size  &&  ISALPHA(off+1))
             return 4;
 
-        /* Check for type 5: <![CDATA[ */
+        /* 유형 5는 '<![CDATA['로 시작한다. */
         if(off + 8 < ctx->size) {
             if(md_ascii_eq(STR(off), _T("![CDATA["), 8))
                 return 5;
         }
     }
 
-    /* Check for type 6: Many possible starting tags listed above. */
+    /* 유형 6은 위 목록에 등록된 블록 태그로 시작한다. */
     if(off + 1 < ctx->size  &&  (ISALPHA(off) || (CH(off) == _T('/') && ISALPHA(off+1)))) {
         int slot;
         const TAG* tags;
@@ -6368,12 +6264,12 @@ md_is_html_block_start_condition(MD_CTX* ctx, OFF beg)
         }
     }
 
-    /* Check for type 7: any COMPLETE other opening or closing tag. */
+    /* 유형 7은 그 밖의 완전한 여는 태그 또는 닫는 태그다. */
     if(off + 1 < ctx->size) {
         OFF end;
 
         if(md_is_html_tag(ctx, NULL, 0, beg, ctx->size, &end)) {
-            /* Only optional whitespace and new line may follow. */
+            /* 태그 뒤에는 공백과 줄바꿈만 올 수 있다. */
             while(end < ctx->size  &&  ISWHITESPACE(end))
                 end++;
             if(end >= ctx->size  ||  ISNEWLINE(end))
@@ -6384,8 +6280,7 @@ md_is_html_block_start_condition(MD_CTX* ctx, OFF beg)
     return false;
 }
 
-/* Case sensitive check whether there is a substring 'what' between 'beg'
- * and end of line. */
+/* 현재 줄의 beg부터 끝까지 대소문자를 구분해 what을 찾는다. */
 static int
 md_line_contains(MD_CTX* ctx, OFF beg, const CHAR* what, SZ what_len, OFF* p_end)
 {
@@ -6403,11 +6298,8 @@ md_line_contains(MD_CTX* ctx, OFF beg, const CHAR* what, SZ what_len, OFF* p_end
     return false;
 }
 
-/* Returns type of HTML block end condition or false if not an end condition.
- *
- * Note it fills p_end even when it is not end condition as the caller
- * does not need to analyze contents of a raw HTML block.
- */
+/* HTML 유형에 맞는 종료 조건을 검사한다. 끝나는 줄이 아니어도 줄 전체가 HTML에 속하므로
+ * p_end는 항상 기록한다. */
 static int
 md_is_html_block_end_condition(MD_CTX* ctx, OFF beg, OFF* p_end)
 {
@@ -6451,7 +6343,7 @@ md_is_html_block_end_condition(MD_CTX* ctx, OFF beg, OFF* p_end)
         case 6:     MD_FALLTHROUGH();
         case 7:
             if(beg >= ctx->size  ||  ISNEWLINE(beg)) {
-                /* Blank line ends types 6 and 7. */
+                /* 유형 6과 7은 빈 줄에서 끝난다. */
                 *p_end = beg;
                 return ctx->html_block_type;
             }
@@ -6464,10 +6356,11 @@ md_is_html_block_end_condition(MD_CTX* ctx, OFF beg, OFF* p_end)
 }
 
 
+/* 새 목록 기호가 앞선 항목과 같은 목록으로 이어질 수 있는지 비교한다. */
 static int
 md_is_container_compatible(const MD_CONTAINER* pivot, const MD_CONTAINER* container)
 {
-    /* Block quote has no "items" like lists. */
+    /* 인용문은 목록처럼 항목이 나뉘지 않는다. */
     if(container->ch == _T('>'))
         return false;
 
@@ -6479,6 +6372,7 @@ md_is_container_compatible(const MD_CONTAINER* pivot, const MD_CONTAINER* contai
     return true;
 }
 
+/* 새로 시작한 인용문이나 목록의 상태를 컨테이너 스택에 쌓는다. */
 static int
 md_push_container(MD_CTX* ctx, const MD_CONTAINER* container)
 {
@@ -6501,6 +6395,7 @@ md_push_container(MD_CTX* ctx, const MD_CONTAINER* container)
     return 0;
 }
 
+/* 새로 열린 컨테이너들을 바깥쪽부터 차례로 블록 배열에 기록한다. */
 static int
 md_enter_child_containers(MD_CTX* ctx, int n_children)
 {
@@ -6520,8 +6415,8 @@ md_enter_child_containers(MD_CTX* ctx, int n_children)
             case _T('-'):
             case _T('+'):
             case _T('*'):
-                /* Remember offset in ctx->block_bytes so we can revisit the
-                 * block if we detect it is a loose list. */
+                /* 나중에 빈 줄 때문에 느슨한 목록으로 판명되면 시작 블록을 고칠 수
+                 * 있도록 바이트 위치를 저장한다. */
                 MD_CHECK(md_end_current_block(ctx));
                 c->block_byte_off = ctx->n_block_bytes;
 
@@ -6551,6 +6446,7 @@ abort:
     return ret;
 }
 
+/* 더 이어지지 않는 컨테이너를 가장 안쪽부터 닫아 지정한 깊이까지 돌아간다. */
 static int
 md_leave_child_containers(MD_CTX* ctx, int n_keep)
 {
@@ -6595,6 +6491,7 @@ abort:
     return ret;
 }
 
+/* 줄 앞의 기호로 인용문, 순서 없는 목록, 순서 있는 목록을 구분한다. */
 static int
 md_is_container_mark(MD_CTX* ctx, unsigned indent, OFF beg, OFF* p_end, MD_CONTAINER* p_container)
 {
@@ -6604,7 +6501,7 @@ md_is_container_mark(MD_CTX* ctx, unsigned indent, OFF beg, OFF* p_end, MD_CONTA
     if(off >= ctx->size  ||  indent >= ctx->code_indent_offset)
         return false;
 
-    /* Check for block quote mark. */
+    /* 인용문을 여는 '>'인지 확인한다. */
     if(CH(off) == _T('>')) {
         off++;
         p_container->ch = _T('>');
@@ -6616,7 +6513,7 @@ md_is_container_mark(MD_CTX* ctx, unsigned indent, OFF beg, OFF* p_end, MD_CONTA
         return true;
     }
 
-    /* Check for list item bullet mark. */
+    /* 글머리 기호가 있는 목록 항목인지 확인한다. */
     if(ISANYOF(off, _T("-+*"))  &&  (off+1 >= ctx->size || ISBLANK(off+1) || ISNEWLINE(off+1))) {
         p_container->ch = CH(off);
         p_container->is_loose = false;
@@ -6627,7 +6524,7 @@ md_is_container_mark(MD_CTX* ctx, unsigned indent, OFF beg, OFF* p_end, MD_CONTA
         return true;
     }
 
-    /* Check for ordered list item marks. */
+    /* 숫자 뒤에 구분자가 붙는 목록인지 확인한다. */
     max_end = off + 9;
     if(max_end > ctx->size)
         max_end = ctx->size;
@@ -6653,6 +6550,7 @@ md_is_container_mark(MD_CTX* ctx, unsigned indent, OFF beg, OFF* p_end, MD_CONTA
     return false;
 }
 
+/* 탭은 다음 탭 위치까지 이동하므로 실제 소비한 문자 수와 들여쓰기 칸 수를 따로 계산한다. */
 static unsigned
 md_line_indentation(MD_CTX* ctx, unsigned total_indent, OFF beg, OFF* p_end)
 {
@@ -6673,8 +6571,8 @@ md_line_indentation(MD_CTX* ctx, unsigned total_indent, OFF beg, OFF* p_end)
 
 static const MD_LINE_ANALYSIS md_dummy_blank_line = { MD_LINE_BLANK, 0, 0, 0, 0, 0 };
 
-/* Analyze type of the line and find some its properties. This serves as a
- * main input for determining type and boundaries of a block. */
+/* 현재 줄의 들여쓰기와 열린 컨테이너, 직전 블록을 함께 보고 줄의 유형과 본문 범위를
+ * 결정한다. md_process_line()은 이 결과로 블록을 계속할지 새로 열지 정한다. */
 static int
 md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
                 const MD_LINE_ANALYSIS* pivot_line, MD_LINE_ANALYSIS* line)
@@ -6696,28 +6594,27 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
     line->beg = off;
     line->enforce_new_block = false;
 
-    /* Given the indentation and block quote marks '>', determine how many of
-     * the current containers are our parents. */
+    /* 들여쓰기와 '>'를 따라가며 기존 컨테이너 중 어디까지가 이 줄의 부모인지 구한다. */
     while(n_parents < ctx->n_containers) {
         MD_CONTAINER* c = &ctx->containers[n_parents];
 
         if(c->ch == _T('>')  &&  line->indent < ctx->code_indent_offset  &&
             off < ctx->size  &&  CH(off) == _T('>'))
         {
-            /* Block quote mark. */
+            /* 인용문 표시를 확인한다. */
             off++;
             total_indent++;
             line->indent = md_line_indentation(ctx, total_indent, off, &off);
             total_indent += line->indent;
 
-            /* The optional 1st space after '>' is part of the block quote mark. */
+            /* '>' 바로 뒤의 공백 한 칸까지 인용문 표시에 포함한다. */
             if(line->indent > 0)
                 line->indent--;
 
             line->beg = off;
 
         } else if(c->ch != _T('>')  &&  line->indent >= c->contents_indent) {
-            /* List. */
+            /* 목록 본문의 들여쓰기와 비교한다. */
             line->indent -= c->contents_indent;
         } else {
             break;
@@ -6727,8 +6624,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
     }
 
     if(off >= ctx->size  ||  ISNEWLINE(off)) {
-        /* Blank line does not need any real indentation to be nested inside
-         * a list. */
+        /* 빈 줄은 들여쓰기가 없어도 목록 안에 남을 수 있다. */
         if(n_brothers + n_children == 0) {
             n_implicit_parents_beg = n_parents;
 
@@ -6737,8 +6633,8 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
                    n_parents <= ctx->last_n_implicit_parents_end  &&
                    ctx->last_n_implicit_parents_end - ctx->last_n_implicit_parents_beg > 0)
                 {
-                    /* All containers in [beg, end) are lists, so any blank line
-                     * starting within that range ends at the same place. */
+                    /* [beg, end) 사이의 부모는 모두 목록이다. 이 구간에서 시작한 빈 줄은
+                     * 같은 깊이까지 이어지므로 계산 결과를 재사용한다. */
                     n_parents = ctx->last_n_implicit_parents_end;
                     break;
                 }
@@ -6751,12 +6647,12 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
     }
 
     while(true) {
-        /* Check whether we are fenced code continuation. */
+        /* 열린 울타리 코드 블록이 계속되는지 먼저 확인한다. */
         if(pivot_line->type == MD_LINE_FENCEDCODE) {
             line->beg = off;
 
-            /* We are another MD_LINE_FENCEDCODE unless we are closing fence
-             * which we transform into MD_LINE_BLANK. */
+            /* 닫는 울타리는 내부적으로 빈 줄로 바꿔 블록을 끝낸다. 다른 줄은 모두 코드
+             * 본문이다. */
             if(line->indent < ctx->code_indent_offset) {
                 if(md_is_closing_code_fence(ctx, CH(pivot_line->beg), off, &off)) {
                     line->type = MD_LINE_BLANK;
@@ -6765,7 +6661,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
                 }
             }
 
-            /* Change indentation accordingly to the initial code fence. */
+            /* 여는 울타리만큼의 들여쓰기를 본문에서 뺀다. */
             if(n_parents == ctx->n_containers) {
                 if(line->indent > pivot_line->indent)
                     line->indent -= pivot_line->indent;
@@ -6777,11 +6673,10 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* Check whether we are HTML block continuation. */
+        /* 앞에서 시작한 HTML 블록이 이어지는지 검사한다. */
         if(pivot_line->type == MD_LINE_HTML  &&  ctx->html_block_type > 0) {
             if(n_parents < ctx->n_containers) {
-                /* HTML block is implicitly ended if the enclosing container
-                 * block ends. */
+                /* 바깥 컨테이너가 끝나면 그 안의 HTML 블록도 함께 끝난다. */
                 ctx->html_block_type = 0;
             } else {
                 int html_block_type;
@@ -6790,10 +6685,10 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
                 if(html_block_type > 0) {
                     MD_ASSERT(html_block_type == ctx->html_block_type);
 
-                    /* Make sure this is the last line of the block. */
+                    /* 이 줄을 마지막으로 블록을 닫는다. */
                     ctx->html_block_type = 0;
 
-                    /* Some end conditions serve as blank lines at the same time. */
+                    /* 종료 조건에 따라 현재 줄 자체가 빈 줄일 수도 있다. */
                     if(html_block_type == 6 || html_block_type == 7) {
                         line->type = MD_LINE_BLANK;
                         line->indent = 0;
@@ -6807,7 +6702,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* Check for blank line. */
+        /* 공백을 지나 줄 끝에 도달했는지 확인한다. */
         if(off >= ctx->size  ||  ISNEWLINE(off)) {
             if(pivot_line->type == MD_LINE_INDENTEDCODE  &&  n_parents == ctx->n_containers) {
                 line->type = MD_LINE_INDENTEDCODE;
@@ -6825,9 +6720,8 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
             break;
         } else {
-            /* CommonMark requires a list item cannot begin with two (or more)
-             * blank lines so we may need to forcefully end the list.
-             * (See https://github.com/mity/md4c/issues/6) */
+            /* CommonMark에서는 목록 항목이 빈 줄 두 개 이상으로 시작할 수 없다. 이 경우
+             * 목록을 끝내야 한다. */
             if(ctx->consecutive_blank_lines >= 2) {
                 if(n_parents > 0  &&  n_parents == ctx->n_containers  &&
                    ctx->containers[n_parents-1].ch != _T('>')  &&
@@ -6844,7 +6738,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             ctx->last_line_has_list_loosening_effect = false;
         }
 
-        /* Check whether we are Setext underline. */
+        /* 앞 문단을 제목으로 바꿀 밑줄인지 먼저 검사한다. */
         if(line->indent < ctx->code_indent_offset  &&  pivot_line->type == MD_LINE_TEXT
             &&  off < ctx->size  &&  ISANYOF2(off, _T('='), _T('-'))
             &&  (n_parents == ctx->n_containers))
@@ -6858,7 +6752,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* Check for thematic break line. */
+        /* 제목의 밑줄이 아니라면 가로 구분선인지 확인한다. */
         if(line->indent < ctx->code_indent_offset
             &&  off < ctx->size  &&  off >= hr_killer)
         {
@@ -6868,8 +6762,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* Check for "brother" container. I.e. whether we are another list item
-         * in already started list. */
+        /* 같은 목록에 속하는 다음 항목이 시작되는지 살핀다. */
         if(n_parents < ctx->n_containers  &&  n_brothers + n_children == 0) {
             OFF tmp;
 
@@ -6885,7 +6778,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
                 total_indent += line->indent;
                 line->beg = off;
 
-                /* Some of the following whitespace actually still belongs to the mark. */
+                /* 기호 뒤의 공백 일부는 목록 기호에 포함된다. */
                 if(off >= ctx->size || ISNEWLINE(off)) {
                     container.contents_indent++;
                 } else if(line->indent <= ctx->code_indent_offset) {
@@ -6904,8 +6797,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* Check for indented code.
-         * Note indented code block cannot interrupt a paragraph. */
+        /* 들여쓰기 코드는 진행 중인 문단을 중간에서 끊을 수 없다. */
         if(line->indent >= ctx->code_indent_offset  &&  (pivot_line->type != MD_LINE_TEXT)) {
             line->type = MD_LINE_INDENTEDCODE;
             line->indent -= ctx->code_indent_offset;
@@ -6913,18 +6805,18 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             break;
         }
 
-        /* Check for start of a new container block. */
+        /* 인용문이나 목록이 새로 시작되는지 확인한다. */
         if(line->indent < ctx->code_indent_offset  &&
            md_is_container_mark(ctx, line->indent, off, &off, &container))
         {
             if(pivot_line->type == MD_LINE_TEXT  &&  n_parents == ctx->n_containers  &&
                         (off >= ctx->size || ISNEWLINE(off))  &&  container.ch != _T('>'))
             {
-                /* Noop. List mark followed by a blank line cannot interrupt a paragraph. */
+                /* 본문이 비어 있는 목록 기호만으로 문단을 끊을 수 없다. */
             } else if(pivot_line->type == MD_LINE_TEXT  &&  n_parents == ctx->n_containers  &&
                         ISANYOF2_(container.ch, _T('.'), _T(')'))  &&  container.start != 1)
             {
-                /* Noop. Ordered list cannot interrupt a paragraph unless the start index is 1. */
+                /* 문단을 끊고 순서 있는 목록을 시작하려면 첫 번호가 1이어야 한다. */
             } else {
                 total_indent += container.contents_indent - container.mark_indent;
                 line->indent = md_line_indentation(ctx, total_indent, off, &off);
@@ -6933,7 +6825,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
                 line->beg = off;
                 line->data = (unsigned char)container.ch;
 
-                /* Some of the following whitespace actually still belongs to the mark. */
+                /* 기호 뒤의 공백 중 어디까지를 목록 표시에 포함할지 계산한다. */
                 if(off >= ctx->size || ISNEWLINE(off)) {
                     container.contents_indent++;
                 } else if(line->indent <= ctx->code_indent_offset) {
@@ -6956,13 +6848,13 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* Check whether we are table continuation. */
+        /* 이전 표가 계속되는지 확인한다. */
         if(pivot_line->type == MD_LINE_TABLE  &&  n_parents == ctx->n_containers) {
             line->type = MD_LINE_TABLE;
             break;
         }
 
-        /* Check for ATX header. */
+        /* '#'로 시작하는 제목을 검사한다. */
         if(line->indent < ctx->code_indent_offset  &&
                 off < ctx->size  &&  CH(off) == _T('#'))
         {
@@ -6975,7 +6867,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* Check whether we are starting code fence. */
+        /* 코드 블록을 여는 울타리인지 확인한다. */
         if(line->indent < ctx->code_indent_offset  &&
                 off < ctx->size  &&  ISANYOF2(off, _T('`'), _T('~')))
         {
@@ -6987,20 +6879,20 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* Check for start of raw HTML block. */
+        /* HTML 블록의 시작인지 판별한다. */
         if(off < ctx->size  &&  CH(off) == _T('<')
             &&  !(ctx->parser.flags & MD_FLAG_NOHTMLBLOCKS))
         {
             ctx->html_block_type = md_is_html_block_start_condition(ctx, off);
 
-            /* HTML block type 7 cannot interrupt paragraph. */
+            /* 유형 7은 진행 중인 문단을 끊을 수 없다. */
             if(ctx->html_block_type == 7  &&  pivot_line->type == MD_LINE_TEXT)
                 ctx->html_block_type = 0;
 
             if(ctx->html_block_type > 0) {
-                /* The line itself also may immediately close the block. */
+                /* 한 줄에서 HTML 블록이 시작하고 끝날 수도 있다. */
                 if(md_is_html_block_end_condition(ctx, off, &off) == ctx->html_block_type) {
-                    /* Make sure this is the last line of the block. */
+                    /* 현재 줄에서 블록이 끝났다고 표시한다. */
                     ctx->html_block_type = 0;
                 }
 
@@ -7010,7 +6902,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* Check for table underline. */
+        /* 앞 줄을 표 머리글로 만드는 구분 행인지 살핀다. */
         if((ctx->parser.flags & MD_FLAG_TABLES)  &&  pivot_line->type == MD_LINE_TEXT
             &&  off < ctx->size  &&  ISANYOF3(off, _T('|'), _T('-'), _T(':'))
             &&  n_parents == ctx->n_containers)
@@ -7026,14 +6918,14 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* By default, we are normal text line. */
+        /* 특별한 구문과 맞지 않으면 일반 텍스트다. */
         line->type = MD_LINE_TEXT;
         if(pivot_line->type == MD_LINE_TEXT  &&  n_brothers + n_children == 0) {
-            /* Lazy continuation. */
+            /* 인용 기호나 들여쓰기가 생략돼도 문단의 연속 줄이면 부모를 유지한다. */
             n_parents = ctx->n_containers;
         }
 
-        /* Check for task mark. */
+        /* 할 일 목록의 체크 표시가 있는지 확인한다. */
         if((ctx->parser.flags & MD_FLAG_TASKLISTS)  &&  n_brothers + n_children > 0  &&
            ISANYOF_(ctx->containers[ctx->n_containers-1].ch, _T("-+*.)")))
         {
@@ -7058,10 +6950,8 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
         break;
     }
 
-    /* Keep verbatim indentation in the source, except for the part consumed
-     * by a container or code block. Only a partially consumed tab needs to be
-     * emitted as spaces. The opening fence keeps its indentation for use by
-     * the following lines. */
+    /* 컨테이너와 코드 블록이 소비한 부분만 빼고 원문의 들여쓰기를 보존한다. 탭의 일부만
+     * 쓴 경우 남은 칸 수를 따로 기록한다. */
     if(line->indent > 0  &&
        (line->type == MD_LINE_INDENTEDCODE  ||  line->type == MD_LINE_HTML  ||
         (line->type == MD_LINE_FENCEDCODE  &&  !line->enforce_new_block)))
@@ -7081,14 +6971,9 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
         line->indent = indent - consumed_indent;
     }
 
-    /* Scan for an end of the line.
-     * NOTE: This is by far the hottest loop in our code. Hence we try to
-     * optimize this, assuming memchr() is highly optimized and uses SIMD
-     * if it's available on the platform.
-     */
+    /* 모든 줄에서 실행되는 탐색이므로 가능한 경우 최적화된 memchr()로 줄 끝을 찾는다. */
     while(off < ctx->size && !ISNEWLINE(off)) {
-        /* Don't look too much ahead to keep the text in CPU cache as we scan
-         * over it twice here. */
+        /* 같은 범위를 두 번 읽으므로 CPU 캐시에 남도록 한 번에 살피는 범위를 제한한다. */
         static const SZ max_lookahead = 2048;
 
         if(ctx->cr_horizon <= off  &&  ctx->cr_horizon < ctx->size) {
@@ -7106,10 +6991,10 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
         off = MIN(ctx->cr_horizon, ctx->lf_horizon);
     }
 
-    /* Set end of the line. */
+    /* 줄바꿈 직전 위치를 본문의 끝으로 기록한다. */
     line->end = off;
 
-    /* But for ATX header, we should exclude the optional trailing mark. */
+    /* ATX 제목 끝에 선택적으로 붙은 '#' 묶음은 본문에서 제외한다. */
     if(line->type == MD_LINE_ATXHEADER) {
         OFF tmp = line->end;
         while(tmp > line->beg && ISBLANK(tmp-1))
@@ -7120,13 +7005,13 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             line->end = tmp;
     }
 
-    /* Trim trailing spaces. */
+    /* 끝에 붙은 공백을 잘라 낸다. */
     if(line->type != MD_LINE_INDENTEDCODE  &&  line->type != MD_LINE_FENCEDCODE  && line->type != MD_LINE_HTML) {
         while(line->end > line->beg && ISBLANK(line->end-1))
             line->end--;
     }
 
-    /* Eat also the new line. */
+    /* 다음 줄에서 시작하도록 줄바꿈도 소비한다. */
     if(off < ctx->size && CH(off) == _T('\r'))
         off++;
     if(off < ctx->size && CH(off) == _T('\n'))
@@ -7134,7 +7019,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
 
     *p_end = off;
 
-    /* If we belong to a list after seeing a blank line, the list is loose. */
+    /* 빈 줄을 지난 뒤 같은 목록이 계속되면 느슨한 목록으로 표시한다. */
     if(prev_line_has_list_loosening_effect  &&  line->type != MD_LINE_BLANK  &&  n_parents + n_brothers > 0) {
         MD_CONTAINER* c = &ctx->containers[n_parents + n_brothers - 1];
         if(c->ch != _T('>')) {
@@ -7143,11 +7028,11 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
         }
     }
 
-    /* Leave any containers we are not part of anymore. */
+    /* 이 줄을 감싸지 않는 컨테이너를 닫는다. */
     if(n_children == 0  &&  n_parents + n_brothers < ctx->n_containers)
         MD_CHECK(md_leave_child_containers(ctx, n_parents + n_brothers));
 
-    /* Enter any container we found a mark for. */
+    /* 이 줄의 기호가 연 컨테이너를 반영한다. */
     if(n_brothers > 0) {
         MD_ASSERT(n_brothers == 1);
         MD_CHECK(md_push_container_bytes(ctx, MD_BLOCK_LI,
@@ -7165,7 +7050,7 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
     }
 
     if(n_children > 0) {
-        /* Check for admonition tag. */
+        /* 인용문 첫머리에 알림 유형을 지정하는 태그가 있는지 검사한다. */
         if((ctx->parser.flags & MD_FLAG_ADMONITIONS)  &&  n_children > 0  &&
            ctx->containers[ctx->n_containers-1].ch == _T('>')  &&  line->type == MD_LINE_TEXT  &&
            3 < line->end - line->beg  && line->end - line->beg < 16  &&
@@ -7185,11 +7070,11 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
             }
         }
 
-        /* Enter all the child container blocks. */
+        /* 이번에 연 모든 자식 컨테이너의 시작을 기록한다. */
         MD_CHECK(md_enter_child_containers(ctx, n_children));
     }
 
-    /* Reference definitions can remove their blocks without emptying the item. */
+    /* 참조 정의를 떼어 내 블록이 사라져도 목록 항목 자체는 비어 있지 않을 수 있다. */
     if(line->type != MD_LINE_BLANK  &&  line->beg < line->end  &&
        ctx->n_containers > 0  &&  ctx->containers[ctx->n_containers-1].ch != _T('>'))
         ctx->containers[ctx->n_containers-1].li_has_content = true;
@@ -7201,36 +7086,36 @@ abort:
     return ret;
 }
 
+/* 분석된 줄을 블록에 반영한다. 앞줄의 의미를 바꾸는 밑줄은 일반적인 블록 전환보다 먼저
+ * 처리한다. */
 static int
 md_process_line(MD_CTX* ctx, const MD_LINE_ANALYSIS** p_pivot_line, MD_LINE_ANALYSIS* line)
 {
     const MD_LINE_ANALYSIS* pivot_line = *p_pivot_line;
     int ret = 0;
 
-    /* Blank line ends current leaf block. */
+    /* 빈 줄은 현재 말단 블록을 끝낸다. */
     if(line->type == MD_LINE_BLANK) {
         MD_CHECK(md_end_current_block(ctx));
-        /* Count only genuinely empty lines: some non-blank lines (e.g. a closing
-         * code fence) are internally retyped as MD_LINE_BLANK but still hold
-         * their text (beg < end), and must not be counted. */
+        /* 닫는 울타리도 내부적으로는 빈 줄로 바뀐다. 빈 줄 보존 옵션에는 실제로 내용이
+         * 없는 줄만 센다. */
         if((ctx->parser.flags & MD_FLAG_PRESERVEBLANKLINES)  &&  line->beg >= line->end)
             ctx->n_blank_lines++;
         *p_pivot_line = &md_dummy_blank_line;
         return 0;
     }
 
-    /* The blank lines preceding this block (if any) form a block separation
-     * which we report before the block itself. */
+    /* 블록 사이의 빈 줄은 다음 블록보다 먼저 알린다. */
     MD_CHECK(md_flush_blank_lines(ctx));
 
     if(line->enforce_new_block)
         MD_CHECK(md_end_current_block(ctx));
 
-    /* Some line types form block on their own. */
+    /* 제목이나 구분선처럼 한 줄만으로 완성되는 블록이다. */
     if(line->type == MD_LINE_HR || line->type == MD_LINE_ATXHEADER) {
         MD_CHECK(md_end_current_block(ctx));
 
-        /* Add our single-line block. */
+        /* 현재 줄 하나로 블록을 열고 닫는다. */
         MD_CHECK(md_start_new_block(ctx, line));
         MD_CHECK(md_add_line_into_current_block(ctx, line));
         MD_CHECK(md_end_current_block(ctx));
@@ -7238,7 +7123,7 @@ md_process_line(MD_CTX* ctx, const MD_LINE_ANALYSIS** p_pivot_line, MD_LINE_ANAL
         return 0;
     }
 
-    /* MD_LINE_SETEXTUNDERLINE changes meaning of the current block and ends it. */
+    /* Setext 밑줄이 앞 문단을 제목으로 바꾸고 그 블록을 끝낸다. */
     if(line->type == MD_LINE_SETEXTUNDERLINE) {
         MD_ASSERT(ctx->current_block != NULL);
         ctx->current_block->type = MD_BLOCK_H;
@@ -7249,15 +7134,14 @@ md_process_line(MD_CTX* ctx, const MD_LINE_ANALYSIS** p_pivot_line, MD_LINE_ANAL
         if(ctx->current_block == NULL) {
             *p_pivot_line = &md_dummy_blank_line;
         } else {
-            /* This happens if we have consumed all the body as link ref. defs.
-             * and downgraded the underline into start of a new paragraph block. */
+            /* 본문이 모두 참조 정의였다면 남은 밑줄이 새 문단의 첫 줄이 된다. */
             line->type = MD_LINE_TEXT;
             *p_pivot_line = line;
         }
         return 0;
     }
 
-    /* MD_LINE_TABLEUNDERLINE changes meaning of the current block. */
+    /* 표 구분 행이 앞의 텍스트를 표 머리글로 바꾼다. */
     if(line->type == MD_LINE_TABLEUNDERLINE) {
         MD_ASSERT(ctx->current_block != NULL);
         MD_ASSERT(ctx->current_block->n_lines == 1);
@@ -7269,23 +7153,24 @@ md_process_line(MD_CTX* ctx, const MD_LINE_ANALYSIS** p_pivot_line, MD_LINE_ANAL
         return 0;
     }
 
-    /* The current block also ends if the line has different type. */
+    /* 앞과 다른 유형의 줄도 기존 블록을 끝낸다. */
     if(line->type != pivot_line->type)
         MD_CHECK(md_end_current_block(ctx));
 
-    /* The current line may start a new block. */
+    /* 필요하면 이 줄에서 새 블록을 연다. */
     if(ctx->current_block == NULL) {
         MD_CHECK(md_start_new_block(ctx, line));
         *p_pivot_line = line;
     }
 
-    /* In all other cases the line is just a continuation of the current block. */
+    /* 그 밖에는 현재 블록의 다음 줄을 덧붙인다. */
     MD_CHECK(md_add_line_into_current_block(ctx, line));
 
 abort:
     return ret;
 }
 
+/* 한 각주의 번호와 인용 횟수, 레이블을 준비한 뒤 본문을 일반 인라인 문법으로 처리한다. */
 static int
 md_process_footnote_def(MD_CTX* ctx, MD_FOOTNOTE_DEF* def)
 {
@@ -7309,8 +7194,7 @@ abort:
     return ret;
 }
 
-/* Render footnote definitions that were actually referenced, in reference order.
- * Called from md_process_doc() after md_process_all_blocks(). */
+/* 문서 본문을 처리한 뒤 실제로 인용된 각주만 첫 인용 순서로 전달한다. */
 static int
 md_process_footnote_defs(MD_CTX* ctx)
 {
@@ -7320,8 +7204,8 @@ md_process_footnote_defs(MD_CTX* ctx)
     if(ctx->footnote_hashtable.n_defs == 0  ||  ctx->next_footnote_index == 0)
         return 0;
 
-    /* Keep definitions in place because the label hash table points into them.
-     * A definition may first be referenced while rendering another one. */
+    /* 해시 테이블이 정의를 직접 가리키므로 정의는 옮기지 않고 포인터만 순서대로 모은다.
+     * 각주를 출력하다 다른 각주가 처음 인용될 수도 있다. */
     ctx->footnote_order = malloc(ctx->footnote_hashtable.n_defs * sizeof(*ctx->footnote_order));
     if(ctx->footnote_order == NULL) {
         MD_LOG("malloc() failed.");
@@ -7346,6 +7230,8 @@ abort:
     return ret;
 }
 
+/* 문서 처리의 중심이다. 먼저 줄을 블록으로 묶어 정의를 모두 수집한다. 그다음 각 블록의
+ * 인라인을 처리해야 문서 뒤에 정의된 링크도 앞에서 참조할 수 있다. */
 static int
 md_process_doc(MD_CTX *ctx)
 {
@@ -7357,6 +7243,7 @@ md_process_doc(MD_CTX *ctx)
 
     MD_ENTER_BLOCK(MD_BLOCK_DOC, NULL);
 
+    /* 다음 줄과 비교할 기준 줄을 덮어쓰지 않도록 두 버퍼를 번갈아 사용한다. */
     while(off < ctx->size) {
         if(line == pivot_line)
             line = (line == &line_buf[0] ? &line_buf[1] : &line_buf[0]);
@@ -7367,17 +7254,18 @@ md_process_doc(MD_CTX *ctx)
 
     MD_CHECK(md_end_current_block(ctx));
 
+    /* 정의를 모두 모은 뒤부터는 레이블로 해당 정의를 바로 검색할 수 있다. */
     MD_CHECK(md_build_ref_def_hashtable(ctx));
     if(ctx->parser.flags & MD_FLAG_FOOTNOTES)
         MD_CHECK(md_build_footnote_def_hashtable(ctx));
 
-    /* Process all blocks. */
+    /* 마지막 줄 뒤에 열린 채 남은 컨테이너를 모두 닫는다. */
     MD_CHECK(md_leave_child_containers(ctx, 0));
-    /* Report any blank lines trailing the document. */
+    /* 문서 끝의 빈 줄도 반영한 뒤 저장한 블록을 순회한다. */
     MD_CHECK(md_flush_blank_lines(ctx));
     MD_CHECK(md_process_all_blocks(ctx));
 
-    /* Emit footnote definitions that were referenced, in reference order. */
+    /* 본문에 등장한 각주만 첫 인용 순서대로 출력한다. */
     if(ctx->parser.flags & MD_FLAG_FOOTNOTES)
         MD_CHECK(md_process_footnote_defs(ctx));
 
@@ -7386,7 +7274,7 @@ md_process_doc(MD_CTX *ctx)
 abort:
 
 #if 0
-    /* Output some memory consumption statistics. */
+    /* 현재는 꺼 둔 메모리 사용 통계 출력 코드다. */
     {
         char buffer[256];
         sprintf(buffer, "Alloced %u bytes for block buffer.",
@@ -7411,10 +7299,12 @@ abort:
 }
 
 
-/********************
- ***  Public API  ***
- ********************/
+/*************************************
+ *** 외부에서 호출하는 파서 진입점 ***
+ *************************************/
 
+/* md_parse() 한 번이 문서 하나를 처리한다. 전체 흐름은 md_process_doc()에서 시작해 줄
+ * 분석, 블록 구성, 인라인 해석, 콜백 호출 순으로 따라가면 된다. */
 int
 md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userdata)
 {
@@ -7428,7 +7318,7 @@ md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userd
         return -1;
     }
 
-    /* Setup context structure. */
+    /* 입력과 콜백을 묶고 플래그에 따라 들여쓰기 기준과 인라인 후보 문자를 정한다. */
     memset(&ctx, 0, sizeof(MD_CTX));
     ctx.text = text;
     ctx.size = size;
@@ -7440,7 +7330,7 @@ md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userd
     ctx.max_ref_def_output = 16 * MIN(size, (MD_SIZE)(1024 * 1024 / 16));
     ctx.footnote_hashtable.def_size = sizeof(MD_FOOTNOTE_DEF);
 
-    /* Reset all mark stacks and lists. */
+    /* 인덱스 0도 유효하므로 비어 있는 스택과 목록은 -1로 초기화한다. */
     for(i = 0; i < (int) SIZEOF_ARRAY(ctx.opener_stacks); i++)
         ctx.opener_stacks[i].top = -1;
     ctx.ptr_stack.top = -1;
@@ -7449,10 +7339,10 @@ md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userd
     ctx.table_cell_boundaries_head = -1;
     ctx.table_cell_boundaries_tail = -1;
 
-    /* All the work. */
+    /* 문서 전체를 읽어 사용자 콜백으로 전달한다. */
     ret = md_process_doc(&ctx);
 
-    /* Clean-up. */
+    /* 성공, 콜백 중단, 내부 오류 모두 이 경로에서 작업용 메모리를 해제한다. */
     md_free_ref_defs(&ctx);
     md_free_footnote_defs(&ctx);
     free(ctx.buffer);

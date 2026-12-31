@@ -9,9 +9,10 @@ from prog import Prog
 from subprocess import TimeoutExpired
 from timeit import default_timer as timer
 
-# list of pairs consisting of input and a regex that must match the output.
+# 각 항목에 마크다운 입력과 결과에 일치해야 하는 정규식을 둔다. 특정 확장이 필요한 경우 실행
+# 옵션도 함께 적는다.
 pathological = {
-    # note - some pythons have limit of 65535 for {num-matches} in re.
+    # 일부 Python 버전에서는 정규식 반복 횟수의 상한이 65535다.
     "U+0000":
             ("abc\u0000de\u0000",
             re.compile("abc\ufffd?de\ufffd?")),
@@ -128,6 +129,8 @@ pathological = {
 
 whitespace_re = re.compile('/s+/')
 
+# 각 입력을 별도 프로세스에서 변환하고 성공, 결과 불일치, 실행 오류, 허용한 실패를 구분해
+# 집계한다.
 def run_tests(args):
     allowed_failures = {"many references": True}
     TIMEOUT = 5
@@ -139,6 +142,7 @@ def run_tests(args):
 
     #print("Testing pathological cases:")
     for description in pathological:
+        # 세 번째 값이 있는 경우에만 해당 예제의 문법 옵션을 적용한다.
         if len(pathological[description]) == 2:
             (inp, regex) = pathological[description]
             prog = Prog(cmdline=args.program)
@@ -149,6 +153,7 @@ def run_tests(args):
         start = timer()
         try:
             rc, actual, err = prog.to_html(inp, TIMEOUT)
+        # 제한 시간 초과는 일반적인 출력 불일치와 구별한다.
         except TimeoutExpired:
             print(description, '[TIMEOUT]')
             if description in allowed_failures:
@@ -165,6 +170,7 @@ def run_tests(args):
                 ignored.append(description)
             else:
                 errored.append(description)
+        # 긴 출력 전체를 보관한 기대 문자열 대신 예제별 정규식으로 결과를 확인한다.
         elif regex.search(actual):
             print('{:35} [PASSED] {:.3f} secs'.format(description, end-start))
             passed.append(description)
@@ -178,6 +184,7 @@ def run_tests(args):
 
     print("%d passed, %d failed, %d errored" %
           (len(passed), len(failed), len(errored)))
+    # 허용한 실패는 목록으로 남기되 전체 테스트의 종료 상태에는 반영하지 않는다.
     if ignored:
         print("Ignoring these allowed failures:")
         for x in ignored:

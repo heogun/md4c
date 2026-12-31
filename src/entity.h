@@ -29,14 +29,15 @@
 #include <stdlib.h>
 
 
-/* Most entities are formed by single Unicode codepoint, few by two codepoints.
- * Single-codepoint entities have codepoints[1] set to zero. */
+/* 이름 하나가 유니코드 코드 포인트 두 개로 풀리는 엔티티도 있다. 한 개뿐이면
+ * codepoints[1]은 0이다. */
 typedef struct ENTITY_tag ENTITY;
 struct ENTITY_tag {
     const char* name;
     unsigned codepoints[2];
 };
 
+/* 이름과 길이를 받아 정적 표의 항목을 반환한다. 일치하는 이름이 없으면 NULL이다. */
 const ENTITY* entity_lookup(const char* name, size_t name_size);
 
 

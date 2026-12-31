@@ -33,29 +33,23 @@
 #endif
 
 
-/* If set, debug output from md_parse() is sent to stderr. */
+/* md_parse()의 진단 메시지를 표준 오류로 내보낸다. */
 #define MD_HTML_FLAG_DEBUG                  0x0001
+/* 엔티티를 유니코드 문자로 풀지 않고 입력 표기를 유지한다. */
 #define MD_HTML_FLAG_VERBATIM_ENTITIES      0x0002
+/* 입력 시작의 UTF-8 바이트 순서 표시(BOM)를 건너뛴다. */
 #define MD_HTML_FLAG_SKIP_UTF8_BOM          0x0004
+/* 빈 요소 등을 XHTML 문법으로 출력한다. */
 #define MD_HTML_FLAG_XHTML                  0x0008
 
 
-/* Render Markdown into HTML.
- *
- * Note only contents of <body> tag is generated. Caller must generate
- * HTML header/footer manually before/after calling md_html().
- *
- * Params input and input_size specify the Markdown input.
- * Callback process_output() gets called with chunks of HTML output.
- * (Typical implementation may just output the bytes to a file or append to
- * some buffer).
- * Param userdata is just propagated back to process_output() callback.
- * Param parser_flags are flags from md4c.h propagated to md_parse().
- * Param render_flags is bitmask of MD_HTML_FLAG_xxxx.
- *
- * Returns -1 on error (if md_parse() fails.)
- * Returns 0 on success.
- */
+/* 마크다운을 HTML의 <body> 안에 들어갈 내용으로 변환한다. 완전한 문서가 필요하면
+ * 호출자가 앞뒤에 문서의 시작과 끝을 붙인다.
+ * input과 input_size로 원문과 길이를 지정한다. HTML이 만들어질 때마다 process_output()에
+ * 조각과 길이, userdata를 전달한다. 콜백에서는 파일에 바로 쓰거나 버퍼에 이어 붙이면
+ * 된다.
+ * parser_flags는 md4c.h의 파서 옵션, renderer_flags는 위 MD_HTML_FLAG_ 계열의 출력
+ * 옵션이다. 성공하면 0, 파싱에 실패하면 -1을 반환한다. */
 int md_html(const MD_CHAR* input, MD_SIZE input_size,
             void (*process_output)(const MD_CHAR*, MD_SIZE, void*),
             void* userdata, unsigned parser_flags, unsigned renderer_flags);

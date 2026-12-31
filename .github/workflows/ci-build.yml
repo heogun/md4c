@@ -5,11 +5,8 @@ on:
   - push
 
 jobs:
-  # Linux builds.
-  #
-  # gcc sometimes warns (e.g. about potentially uninitialized variables) only
-  # when some optimizations are enabled. So we build Debug as well as Release
-  # on Linux. The Debug build also collects and uploads test coverage.
+  # GCC의 일부 경고는 최적화할 때만 나타나므로 Linux에서 Debug와 Release를 모두 검사한다.
+  # 코드 커버리지 수집과 업로드는 Debug 빌드에서 맡는다.
   linux-debug:
     runs-on: ubuntu-latest
     steps:
@@ -43,10 +40,8 @@ jobs:
       - name: Test
         run: python3 ./scripts/run-tests.py
 
-  # Windows builds.
-  #
-  # We do both 32 and 64-bit builds. Also note 32-bit does Debug build while
-  # 64-bit one does Release build. (Full matrix would likely be an overkill.)
+  # Windows에서는 32비트 Debug와 64비트 Release를 조합해 두 아키텍처와 빌드 유형을 모두
+  # 확인한다.
   windows-32-debug:
     runs-on: windows-latest
     steps:
